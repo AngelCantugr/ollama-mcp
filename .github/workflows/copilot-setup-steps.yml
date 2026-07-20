@@ -49,7 +49,7 @@ jobs:
       - name: Install go-task
         # Taskfile.yaml drives all developer commands — install go-task so
         # the agent can invoke `task check`, `task test`, etc. directly.
-        uses: arduino/setup-task@v2
+        uses: arduino/setup-task@v3
         with:
           version: 3.x
           repo-token: ${{ secrets.GITHUB_TOKEN }}
