@@ -12,6 +12,7 @@ from ollama_mcp import client
 from ollama_mcp.envelope import wrap_untrusted
 from ollama_mcp.errors import ErrorCode, make_error
 from ollama_mcp.logging import get_logger, log_tool_call
+from ollama_mcp.paths import PathError
 from ollama_mcp.storage import get_repo
 from ollama_mcp.tools import register_tool
 
@@ -108,8 +109,10 @@ async def compare(arguments: dict[str, Any]) -> dict[str, Any]:
     timeout_ms = _resolve_timeout_ms(arguments.get("timeout_ms"))
     max_concurrency = _resolve_max_concurrency(arguments.get("max_concurrency"))
 
-    repo = get_repo()
+    # get_repo() can raise PathError/OSError (unwritable DATA_DIR) — it must
+    # sit inside the try so failures become envelopes, not MCP-stream leaks.
     try:
+        repo = get_repo()
         eval_id = repo.insert_partial(
             prompt=prompt,
             models=models,
@@ -127,7 +130,7 @@ async def compare(arguments: dict[str, Any]) -> dict[str, Any]:
             eval_id=None,
         )
         return payload
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, PathError, OSError) as exc:
         payload = _error_payload(
             ErrorCode.DB_ERROR, f"Database error while creating eval row: {exc}"
         )

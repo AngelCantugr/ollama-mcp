@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from ollama_mcp import client
+from ollama_mcp.envelope import wrap_untrusted
 from ollama_mcp.errors import ErrorCode, make_error
 from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.storage import get_repo
@@ -78,46 +79,46 @@ async def score_comparison(arguments: dict[str, Any]) -> dict[str, Any]:
 
     if not isinstance(eval_id, str) or not eval_id:
         return _invalid_input(
-            start, "tool=score_comparison", "Field 'eval_id' must be a non-empty string."
+            start, "score_comparison", "Field 'eval_id' must be a non-empty string."
         )
     if not isinstance(criteria, list) or len(criteria) == 0:
         return _invalid_input(
-            start, "tool=score_comparison", "Field 'criteria' must be a non-empty list."
+            start, "score_comparison", "Field 'criteria' must be a non-empty list."
         )
     if not all(isinstance(c, str) for c in criteria):
         return _invalid_input(
-            start, "tool=score_comparison", "Field 'criteria' must contain only strings."
+            start, "score_comparison", "Field 'criteria' must contain only strings."
         )
     if not isinstance(scores, dict) or len(scores) == 0:
         return _invalid_input(
-            start, "tool=score_comparison", "Field 'scores' must be a non-empty object."
+            start, "score_comparison", "Field 'scores' must be a non-empty object."
         )
     for model_name, entry in scores.items():
         if not isinstance(entry, dict):
             return _invalid_input(
                 start,
-                "tool=score_comparison",
+                "score_comparison",
                 f"scores[{model_name!r}] must be an object with 'score' and 'reasoning'.",
             )
         if "score" not in entry or not isinstance(entry["score"], (int, float)):
             return _invalid_input(
                 start,
-                "tool=score_comparison",
+                "score_comparison",
                 f"scores[{model_name!r}]['score'] must be a number.",
             )
         if "reasoning" not in entry or not isinstance(entry["reasoning"], str):
             return _invalid_input(
                 start,
-                "tool=score_comparison",
+                "score_comparison",
                 f"scores[{model_name!r}]['reasoning'] must be a string.",
             )
     if not isinstance(winner, str) or not winner:
         return _invalid_input(
-            start, "tool=score_comparison", "Field 'winner' must be a non-empty string."
+            start, "score_comparison", "Field 'winner' must be a non-empty string."
         )
     if notes is not None and not isinstance(notes, str):
         return _invalid_input(
-            start, "tool=score_comparison", "Field 'notes' must be a string when provided."
+            start, "score_comparison", "Field 'notes' must be a string when provided."
         )
 
     # --- persist scores ---
@@ -132,7 +133,7 @@ async def score_comparison(arguments: dict[str, Any]) -> dict[str, Any]:
             notes=notes,
         )
     except KeyError:
-        return _invalid_input(start, "tool=score_comparison", f"unknown eval_id {eval_id!r}")
+        return _invalid_input(start, "score_comparison", f"unknown eval_id {eval_id!r}")
     except Exception as exc:
         duration_ms = _duration_ms(start)
         log_tool_call(
@@ -224,39 +225,39 @@ async def judge_with_model(arguments: dict[str, Any]) -> dict[str, Any]:
 
     if not isinstance(prompt, str) or not prompt:
         return _invalid_input(
-            start, "tool=judge_with_model", "Field 'prompt' must be a non-empty string."
+            start, "judge_with_model", "Field 'prompt' must be a non-empty string."
         )
     if not isinstance(models, list) or len(models) < 2:
         return _invalid_input(
-            start, "tool=judge_with_model", "Field 'models' must be a list with at least 2 entries."
+            start, "judge_with_model", "Field 'models' must be a list with at least 2 entries."
         )
     if not all(isinstance(m, str) for m in models):
         return _invalid_input(
-            start, "tool=judge_with_model", "Field 'models' must contain only strings."
+            start, "judge_with_model", "Field 'models' must contain only strings."
         )
     if not isinstance(judge_model, str) or not judge_model:
         return _invalid_input(
-            start, "tool=judge_with_model", "Field 'judge_model' must be a non-empty string."
+            start, "judge_with_model", "Field 'judge_model' must be a non-empty string."
         )
     if not isinstance(criteria, list) or len(criteria) == 0:
         return _invalid_input(
-            start, "tool=judge_with_model", "Field 'criteria' must be a non-empty list."
+            start, "judge_with_model", "Field 'criteria' must be a non-empty list."
         )
     if not all(isinstance(c, str) for c in criteria):
         return _invalid_input(
-            start, "tool=judge_with_model", "Field 'criteria' must contain only strings."
+            start, "judge_with_model", "Field 'criteria' must contain only strings."
         )
     if task_type is not None and task_type not in _VALID_TASK_TYPES:
         return _invalid_input(
             start,
-            "tool=judge_with_model",
+            "judge_with_model",
             f"Field 'task_type' must be one of {sorted(_VALID_TASK_TYPES)!r} when provided.",
         )
     if tags is not None and (
         not isinstance(tags, list) or not all(isinstance(t, str) for t in tags)
     ):
         return _invalid_input(
-            start, "tool=judge_with_model", "Field 'tags' must be a list of strings when provided."
+            start, "judge_with_model", "Field 'tags' must be a list of strings when provided."
         )
 
     # --- resolve timeout ---
@@ -268,7 +269,7 @@ async def judge_with_model(arguments: dict[str, Any]) -> dict[str, Any]:
     else:
         return _invalid_input(
             start,
-            "tool=judge_with_model",
+            "judge_with_model",
             "Field 'timeout_ms' must be an integer >= 1 when provided.",
         )
 
@@ -492,7 +493,7 @@ async def judge_with_model(arguments: dict[str, Any]) -> dict[str, Any]:
         raw_judge_output = str(raw_judge_output)
 
     # --- parse judge output defensively (trust model's JSON, not its prose) ---
-    parsed = _parse_judge_output(raw_judge_output)
+    parsed = _parse_judge_output(raw_judge_output, frozenset(r["model"] for r in successful))
     if parsed is None:
         duration_ms = _duration_ms(start)
         log_tool_call(
@@ -504,7 +505,10 @@ async def judge_with_model(arguments: dict[str, Any]) -> dict[str, Any]:
             eval_id=eval_id,
         )
         return {
-            "error": make_error(ErrorCode.INVALID_INPUT, "judge model output unparseable")["error"],
+            "error": make_error(
+                ErrorCode.INVALID_INPUT,
+                "judge model output unparseable or referenced models outside the comparison",
+            )["error"],
             "duration_ms": duration_ms,
             "eval_id": eval_id,
         }
@@ -565,10 +569,20 @@ async def judge_with_model(arguments: dict[str, Any]) -> dict[str, Any]:
         error_code=None,
         eval_id=eval_id,
     )
+    # Reasoning is free-form local-model text; wrap it so it reaches Claude
+    # under the same untrusted envelope as every other model output. The DB
+    # keeps the raw text — the envelope is a transport boundary, not storage.
+    wrapped_scores = {
+        model_name: {
+            "score": entry["score"],
+            "reasoning": wrap_untrusted(judge_model, entry["reasoning"]),
+        }
+        for model_name, entry in judge_scores.items()
+    }
     return {
         "eval_id": eval_id,
         "winner": winner,
-        "scores": judge_scores,
+        "scores": wrapped_scores,
         "criteria": criteria,
         "judge_model": judge_model,
         "logged": True,
@@ -580,12 +594,16 @@ async def judge_with_model(arguments: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _parse_judge_output(raw: str) -> tuple[dict[str, Any], str] | None:
+def _parse_judge_output(
+    raw: str, allowed_models: frozenset[str]
+) -> tuple[dict[str, Any], str] | None:
     """Extract (scores, winner) from the judge model's raw text output.
 
     Returns ``None`` if the output cannot be parsed or fails structural
     validation — the caller must then return an INVALID_INPUT error rather
-    than forwarding whatever the judge said.
+    than forwarding whatever the judge said. Score keys are judge-controlled
+    text, so any key outside ``allowed_models`` rejects the whole output —
+    a hallucinated model name must not flow into the eval row or response.
     """
     # The judge model may wrap the JSON in markdown code fences.
     text = raw.strip()
@@ -621,6 +639,8 @@ def _parse_judge_output(raw: str) -> tuple[dict[str, Any], str] | None:
     # Validate each score entry
     scores: dict[str, Any] = {}
     for model_name, entry in scores_raw.items():
+        if model_name not in allowed_models:
+            return None
         if not isinstance(entry, dict):
             return None
         score_val = entry.get("score")

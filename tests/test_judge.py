@@ -259,13 +259,23 @@ async def test_judge_with_model_happy_path(ollama_mock: MockRouter) -> None:
     assert "eval_id" in result
     assert isinstance(result["scores"], dict)
     assert result["scores"]["mistral"]["score"] == 9
+    # Reasoning is local-model text and must reach Claude inside the
+    # untrusted envelope, attributed to the judge model.
+    assert result["scores"]["mistral"]["reasoning"] == (
+        '<ollama_output model="llama3" untrusted="true">Excellent</ollama_output>'
+    )
 
-    # Verify DB row
+    # Verify DB row (stores raw reasoning — the envelope is transport-only)
     repo = get_repo()
     row = repo.get(result["eval_id"])
     assert row is not None
     assert row["winner"] == "mistral"
     assert row["judge_model"] == "llama3"
+    stored_scores = row["scores"]
+    assert stored_scores is not None
+    mistral_entry = stored_scores["mistral"]
+    assert isinstance(mistral_entry, dict)
+    assert mistral_entry["reasoning"] == "Excellent"
 
 
 async def test_judge_with_model_winner_computed_from_scores_when_absent(
@@ -570,6 +580,48 @@ async def test_judge_with_model_judge_unparseable_output(ollama_mock: MockRouter
 
     assert result["error"]["code"] == "INVALID_INPUT"
     assert "unparseable" in result["error"]["message"]
+    assert "eval_id" in result
+
+
+async def test_judge_with_model_rejects_scores_for_unknown_models(
+    ollama_mock: MockRouter,
+) -> None:
+    """Score keys are judge-controlled text; a hallucinated model name must
+    reject the whole output instead of flowing into the eval row."""
+    call_count = 0
+
+    def _generate(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        body = json.loads(request.content)
+        call_count += 1
+        model = body.get("model", "unknown")
+        if call_count <= 2:
+            return httpx.Response(
+                200, json={"model": model, "response": "response text", "done": True}
+            )
+        judge_json = json.dumps(
+            {
+                "scores": {
+                    "llama3": {"score": 7, "reasoning": "ok"},
+                    "gpt-5-imaginary": {"score": 10, "reasoning": "invented"},
+                },
+                "winner": "gpt-5-imaginary",
+            }
+        )
+        return httpx.Response(200, json={"model": model, "response": judge_json, "done": True})
+
+    ollama_mock.post("/api/generate").mock(side_effect=_generate)
+
+    result = await judge_with_model(
+        {
+            "prompt": "Hello",
+            "models": ["llama3", "mistral"],
+            "judge_model": "llama3",
+            "criteria": ["quality"],
+        }
+    )
+
+    assert result["error"]["code"] == "INVALID_INPUT"
     assert "eval_id" in result
 
 
