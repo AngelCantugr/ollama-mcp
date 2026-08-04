@@ -29,5 +29,13 @@ class ErrorEnvelope(TypedDict):
     error: ErrorDetail
 
 
-def make_error(code: ErrorCode, message: str) -> ErrorEnvelope:
-    return {"error": {"code": code.value, "message": message, "retryable": RETRYABLE[code]}}
+def make_error(code: ErrorCode, message: str, *, retryable: bool | None = None) -> ErrorEnvelope:
+    """Build the unified error envelope.
+
+    `retryable` defaults from the RETRYABLE table; pass an explicit value only
+    when a path knowingly deviates (e.g. deterministic internal bugs reported
+    under DB_ERROR must not invite retries). Keeping the override here — not
+    as post-hoc dict mutation at call sites — keeps the table authoritative.
+    """
+    resolved = RETRYABLE[code] if retryable is None else retryable
+    return {"error": {"code": code.value, "message": message, "retryable": resolved}}

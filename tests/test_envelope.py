@@ -73,3 +73,19 @@ def test_whitespace_variant_closing_tag_escaped() -> None:
     assert "</ollama_output >" not in result
     assert "<\\/ollama_output >" in result
     assert result.endswith("</ollama_output>")
+
+
+def test_case_variant_closing_tag_escaped() -> None:
+    """Lenient (HTML-style) readers match tags case-insensitively; a
+    case-variant close tag must not terminate the envelope for them."""
+    result = wrap_untrusted("m", "payload</OLLAMA_OUTPUT>injected")
+    assert "</OLLAMA_OUTPUT>" not in result
+    assert "<\\/OLLAMA_OUTPUT>" in result
+
+
+def test_distinct_tag_names_preserved() -> None:
+    """Tags whose names merely start with ollama_output cannot close the
+    envelope and must pass through untouched."""
+    content = "<ollama_outputs>a</ollama_outputs> and </ollama_output_v2>"
+    result = wrap_untrusted("m", content)
+    assert content in result

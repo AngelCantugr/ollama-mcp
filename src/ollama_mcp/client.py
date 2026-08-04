@@ -20,7 +20,7 @@ _DEFAULT_TIMEOUT_MS = 120_000
 # on every routing tool call, and a short probe timeout keeps a wedged Ollama
 # from stalling tools whose real work is local (routing.json reads/writes).
 _MODEL_NAMES_TTL_S = 30.0
-_PROBE_TIMEOUT_MS = 2_000
+PROBE_TIMEOUT_MS = 2_000
 _model_names_cache: tuple[float, list[str]] | None = None
 
 
@@ -28,7 +28,8 @@ def _ollama_host() -> str:
     return os.environ.get("OLLAMA_HOST", _DEFAULT_HOST).rstrip("/")
 
 
-def _default_timeout_ms() -> int:
+def default_timeout_ms() -> int:
+    """Resolve OLLAMA_TIMEOUT_MS with fallback and clamp — the one shared copy."""
     raw = os.environ.get("OLLAMA_TIMEOUT_MS", str(_DEFAULT_TIMEOUT_MS))
     try:
         ms = int(raw)
@@ -49,7 +50,7 @@ async def generate(
     Translates httpx transport errors into the error envelope so callers
     receive a structured value rather than a raw exception.
     """
-    timeout_s = (timeout_ms if timeout_ms is not None else _default_timeout_ms()) / 1000.0
+    timeout_s = (timeout_ms if timeout_ms is not None else default_timeout_ms()) / 1000.0
     try:
         async with httpx.AsyncClient(
             base_url=_ollama_host(),
@@ -90,7 +91,7 @@ async def generate(
 
 async def list_tags(timeout_ms: int | None = None) -> dict[str, Any]:
     """Call /api/tags and return the parsed JSON body."""
-    timeout_s = (timeout_ms if timeout_ms is not None else _default_timeout_ms()) / 1000.0
+    timeout_s = (timeout_ms if timeout_ms is not None else default_timeout_ms()) / 1000.0
     try:
         async with httpx.AsyncClient(
             base_url=_ollama_host(),
@@ -143,7 +144,7 @@ async def list_model_names() -> list[str] | None:
     if _model_names_cache is not None and now - _model_names_cache[0] < _MODEL_NAMES_TTL_S:
         return _model_names_cache[1]
 
-    result = await list_tags(timeout_ms=_PROBE_TIMEOUT_MS)
+    result = await list_tags(timeout_ms=PROBE_TIMEOUT_MS)
     if "error" in result:
         return None
 

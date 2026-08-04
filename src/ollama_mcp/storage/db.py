@@ -7,6 +7,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from importlib import resources
+from typing import NamedTuple
 
 from ollama_mcp.logging import get_logger
 from ollama_mcp.paths import create_data_file
@@ -112,7 +113,13 @@ def migrate(conn: sqlite3.Connection) -> None:
 # re-ran migration discovery on every invocation. The cache key includes the
 # file identity (dev, inode), not just the path: an externally deleted or
 # replaced evals.db must trigger a reopen, not silent writes to a ghost inode.
-_CACHED_CONN: tuple[str, tuple[int, int], sqlite3.Connection] | None = None
+class _CachedConn(NamedTuple):
+    path: str
+    identity: tuple[int, int]
+    conn: sqlite3.Connection
+
+
+_CACHED_CONN: _CachedConn | None = None
 
 
 def _file_identity(db_path: str) -> tuple[int, int]:
@@ -130,14 +137,23 @@ def get_repo() -> EvalsRepo:
     connection, not once per tool call.
     """
     global _CACHED_CONN
-    # create_data_file recreates a deleted DB file, so _file_identity below
-    # always has a file to stat — a fresh (empty) file gets a new inode and
-    # therefore misses the cache and re-migrates.
+    # create_data_file recreates a deleted DB file, so the stat below normally
+    # has a file to see — a fresh (empty) file gets a new inode and therefore
+    # misses the cache and re-migrates. External deletion can still race the
+    # create/stat window, so one recreate retry closes the TOCTOU gap.
     db_path = _resolve_db_path()
-    identity = _file_identity(db_path)
+    try:
+        identity = _file_identity(db_path)
+    except FileNotFoundError:
+        db_path = _resolve_db_path()
+        identity = _file_identity(db_path)
 
-    if _CACHED_CONN is not None and _CACHED_CONN[0] == db_path and _CACHED_CONN[1] == identity:
-        return EvalsRepo(_CACHED_CONN[2])
+    if (
+        _CACHED_CONN is not None
+        and _CACHED_CONN.path == db_path
+        and _CACHED_CONN.identity == identity
+    ):
+        return EvalsRepo(_CACHED_CONN.conn)
 
     close_cached_connection()
     conn = _open_connection(db_path)
@@ -146,7 +162,7 @@ def get_repo() -> EvalsRepo:
     except Exception:
         conn.close()
         raise
-    _CACHED_CONN = (db_path, identity, conn)
+    _CACHED_CONN = _CachedConn(path=db_path, identity=identity, conn=conn)
     return EvalsRepo(conn)
 
 
@@ -154,5 +170,5 @@ def close_cached_connection() -> None:
     """Close and drop the cached connection (tests, shutdown)."""
     global _CACHED_CONN
     if _CACHED_CONN is not None:
-        _CACHED_CONN[2].close()
+        _CACHED_CONN.conn.close()
         _CACHED_CONN = None

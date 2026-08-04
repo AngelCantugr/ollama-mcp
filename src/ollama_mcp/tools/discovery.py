@@ -148,7 +148,9 @@ async def health(arguments: dict[str, Any]) -> dict[str, Any]:
     data_dir = paths.get_data_dir()
 
     ollama_status = "ok"
-    tags_response = await client.list_tags()
+    # health is a liveness probe — it must answer fast, not wait out the full
+    # inference timeout against a wedged Ollama.
+    tags_response = await client.list_tags(timeout_ms=client.PROBE_TIMEOUT_MS)
     tags_error_code = _error_code(tags_response)
     if tags_error_code == ErrorCode.OLLAMA_UNREACHABLE.value:
         ollama_status = "unreachable"

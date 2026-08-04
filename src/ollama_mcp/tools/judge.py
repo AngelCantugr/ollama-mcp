@@ -10,7 +10,6 @@ asks a designated local Ollama model to score the outputs autonomously.
 from __future__ import annotations
 
 import json
-import os
 import time
 from typing import Any
 
@@ -21,14 +20,12 @@ from ollama_mcp.envelope import wrap_untrusted
 from ollama_mcp.errors import ErrorCode, make_error
 from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.storage import get_repo
+from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER
 from ollama_mcp.tools import register_tool
 
-_DEFAULT_TIMEOUT_MS = 120_000
 _log = get_logger("ollama_mcp.tools.judge")
 
-_VALID_TASK_TYPES = frozenset(
-    ["code", "summary", "explanation", "reasoning", "extraction", "translation", "general", "other"]
-)
+_VALID_TASK_TYPES = frozenset(TASK_TYPE_ORDER)
 
 
 # ---------------------------------------------------------------------------
@@ -191,19 +188,7 @@ async def score_comparison(arguments: dict[str, Any]) -> dict[str, Any]:
                 "minItems": 1,
                 "description": "Criteria the judge model uses (e.g. ['clarity', 'conciseness']).",
             },
-            "task_type": {
-                "type": "string",
-                "enum": [
-                    "code",
-                    "summary",
-                    "explanation",
-                    "reasoning",
-                    "extraction",
-                    "translation",
-                    "general",
-                    "other",
-                ],
-            },
+            "task_type": {"type": "string", "enum": list(TASK_TYPE_ORDER)},
             "timeout_ms": {"type": "integer", "minimum": 1},
             "tags": {"type": "array", "items": {"type": "string"}},
         },
@@ -651,6 +636,12 @@ def _parse_judge_output(
             return None
         scores[model_name] = {"score": score_val, "reasoning": reasoning_val}
 
+    # Judging means comparing ALL successful candidates — a partial score set
+    # (e.g. an injected candidate coaxing the judge into scoring only itself)
+    # would crown an unopposed winner and pollute the insights loop.
+    if set(scores) != set(allowed_models):
+        return None
+
     # Determine winner: use judge's explicit winner if valid, else compute from scores.
     winner_raw = data.get("winner")
     if isinstance(winner_raw, str) and winner_raw in scores:
@@ -663,12 +654,7 @@ def _parse_judge_output(
 
 
 def _resolve_timeout_ms() -> int:
-    raw = os.environ.get("OLLAMA_TIMEOUT_MS", str(_DEFAULT_TIMEOUT_MS))
-    try:
-        ms = int(raw)
-    except ValueError:
-        return _DEFAULT_TIMEOUT_MS
-    return ms if ms > 0 else _DEFAULT_TIMEOUT_MS
+    return client.default_timeout_ms()
 
 
 def _duration_ms(start: float) -> int:

@@ -121,6 +121,8 @@ All tools share a uniform error contract. On error a tool returns:
 
 `route` falls back to the configured `default` model on `MODEL_NOT_FOUND` and surfaces `matched_rule: "fallback"`.
 
+Unhandled internal exceptions (bugs) also surface under `DB_ERROR` but always carry `retryable: false` — a deterministic failure must not invite retries. The 5-code set is deliberately closed; internal errors are distinguishable by the `"internal error in tool ..."` message prefix.
+
 ---
 
 ## MCP Tools
@@ -144,12 +146,18 @@ Returns all models currently pulled in Ollama. Includes `digest` and `family` fo
 
 #### `health`
 
-Canonical reachability probe. Pings Ollama and confirms DB writability.
+Canonical reachability probe. Pings Ollama (with a short probe timeout, never the full inference timeout) and confirms DB writability. When Ollama is reachable, also reports config/reality drift: whether every model referenced by `routing.json` is actually pulled.
 
 ```python
 # Output:
-{ "ollama": "ok", "db": "ok", "data_dir": "/Users/.../.ollama-mcp" }
+{
+  "ollama": "ok", "db": "ok", "data_dir": "/Users/.../.ollama-mcp",
+  "routing_models_available": false,
+  "routing_models_missing": ["deepseek-r1:32b"]
+}
 ```
+
+The `routing_models_*` fields are omitted when Ollama is unreachable or the routing config cannot be read — the health call itself never fails over them.
 
 ---
 
@@ -270,23 +278,29 @@ Fully autonomous variant. Runs `compare` internally, then asks a designated loca
 ```python
 # Output:
 {
-  "rules": { "code": "codellama", "summary": "mistral", "general": "llama3" },
-  "tier_overrides": { "fast": "phi4" },
-  "default": "llama3"
+  "rules": { "code": "qwen3-coder:30b", "summary": "gemma4:26b", "general": "qwen3-coder:30b" },
+  "tier_overrides": { "fast": "qwen3:8b" },
+  "default": "qwen3-coder:30b",
+  "missing_models": []
 }
 ```
+
+`missing_models` lists configured models absent from `/api/tags` (best-effort annotation; omitted entirely when Ollama is unreachable).
 
 > Note: `fast` is a constraint, not a task. It moves under `tier_overrides`. Callers can pass `tier: "fast"` to `route` to bias toward the fast model for any task.
 
 #### `update_routing_rule`
 
-Append-only writes; previous mapping is preserved in `routing_history`.
+Append-only writes; the previous mapping is recorded in `routing_history` on a best-effort basis: the config write is atomic and authoritative, and if the history insert then fails the call still succeeds (`updated: true`) with a `history_error` field — callers must NOT retry, since the rule is already applied and a retry would record a bogus no-op transition. Such calls are logged with `status: "partial"` in the tool-call log. A `warning` field flags a model that is not currently pulled.
 
 ```python
 # Input:
 { "task": "summary", "model": "phi4", "reason": "faster and scores equally on clarity" }
 # Output:
-{ "updated": true, "previous_model": "mistral", "new_model": "phi4" }
+{ "updated": true, "previous_model": "gemma4:26b", "new_model": "phi4" }
+# Output (partial success):
+{ "updated": true, "previous_model": "gemma4:26b", "new_model": "phi4",
+  "history_error": "routing.json updated, but recording routing_history failed: ..." }
 ```
 
 #### `suggest_routing_updates`

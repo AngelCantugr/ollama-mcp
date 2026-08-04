@@ -23,7 +23,6 @@ from ollama_mcp.tools import register_tool
 
 _log = get_logger("ollama_mcp.tools.routing")
 
-_DEFAULT_TIMEOUT_MS = 120_000
 _DEFAULT_ROUTING_CONFIG = "routing.json"
 _ROUTING_CONFIG_ENV = "ROUTING_CONFIG"
 _TASK_TYPES = frozenset(TASK_TYPE_ORDER)
@@ -79,19 +78,7 @@ async def _missing_models(config: dict[str, Any]) -> list[str] | None:
         "type": "object",
         "properties": {
             "prompt": {"type": "string"},
-            "task_type": {
-                "type": "string",
-                "enum": [
-                    "code",
-                    "summary",
-                    "explanation",
-                    "reasoning",
-                    "extraction",
-                    "translation",
-                    "general",
-                    "other",
-                ],
-            },
+            "task_type": {"type": "string", "enum": list(TASK_TYPE_ORDER)},
             "tier": {
                 "type": "string",
                 "description": "Optional tier override (e.g. 'fast'). Wins over task_type if set.",
@@ -333,7 +320,10 @@ async def get_routing_config(arguments: dict[str, Any]) -> dict[str, Any]:
     name="update_routing_rule",
     description=(
         "Update a single routing rule. Writes the change to routing.json (atomic) and "
-        "records the transition in routing_history."
+        "records the transition in routing_history. Partial success is possible: if the "
+        "history insert fails after the config write, the response still carries "
+        "updated=true plus a 'history_error' field — do not retry, the rule is already "
+        "applied. A 'warning' field flags a model that is not currently pulled."
     ),
     input_schema={
         "type": "object",
@@ -470,12 +460,14 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
         _log.error("routing_history insert failed after config write: %s", exc)
         history_error = f"routing.json updated, but recording routing_history failed: {exc}"
 
+    # The structured tool-call log is the observability contract — a lost
+    # history row must be discoverable there, not only in a free-text line.
     log_tool_call(
         tool="update_routing_rule",
         duration_ms=_duration_ms(start),
         model=model,
-        status="ok",
-        error_code=None,
+        status="ok" if history_error is None else "partial",
+        error_code=None if history_error is None else ErrorCode.DB_ERROR.value,
         eval_id=None,
     )
     result: dict[str, Any] = {
@@ -837,14 +829,7 @@ def _is_better_candidate(left: dict[str, Any], right: dict[str, Any]) -> bool:
 
 
 def _resolve_timeout_ms() -> int:
-    raw = os.environ.get("OLLAMA_TIMEOUT_MS", str(_DEFAULT_TIMEOUT_MS))
-    try:
-        timeout_ms = int(raw)
-    except ValueError:
-        return _DEFAULT_TIMEOUT_MS
-    if timeout_ms < 1:
-        return _DEFAULT_TIMEOUT_MS
-    return timeout_ms
+    return client.default_timeout_ms()
 
 
 def _extract_error(payload: dict[str, Any]) -> dict[str, str] | None:

@@ -15,11 +15,6 @@ from ollama_mcp.tools import get_registry, routing
 
 
 @pytest.fixture(autouse=True)
-def _clear_routing_cache() -> None:
-    routing._invalidate_cache()
-
-
-@pytest.fixture(autouse=True)
 def _installed_models(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stub the /api/tags availability lookup so routing tests stay hermetic.
 

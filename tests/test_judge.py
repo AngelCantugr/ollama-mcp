@@ -583,6 +583,45 @@ async def test_judge_with_model_judge_unparseable_output(ollama_mock: MockRouter
     assert "eval_id" in result
 
 
+async def test_judge_with_model_rejects_partial_score_coverage(
+    ollama_mock: MockRouter,
+) -> None:
+    """A judge that scores only one of the successful candidates must be
+    rejected — an unopposed 'winner' would pollute the insights loop."""
+    call_count = 0
+
+    def _generate(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        body = json.loads(request.content)
+        call_count += 1
+        model = body.get("model", "unknown")
+        if call_count <= 2:
+            return httpx.Response(
+                200, json={"model": model, "response": "response text", "done": True}
+            )
+        judge_json = json.dumps(
+            {
+                "scores": {"mistral": {"score": 10, "reasoning": "only scored myself"}},
+                "winner": "mistral",
+            }
+        )
+        return httpx.Response(200, json={"model": model, "response": judge_json, "done": True})
+
+    ollama_mock.post("/api/generate").mock(side_effect=_generate)
+
+    result = await judge_with_model(
+        {
+            "prompt": "Hello",
+            "models": ["llama3", "mistral"],
+            "judge_model": "llama3",
+            "criteria": ["quality"],
+        }
+    )
+
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert "eval_id" in result
+
+
 async def test_judge_with_model_rejects_scores_for_unknown_models(
     ollama_mock: MockRouter,
 ) -> None:

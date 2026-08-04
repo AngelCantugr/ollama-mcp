@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
 
 import pytest
 
 from ollama_mcp.storage import get_repo
+from ollama_mcp.storage.db import _resolve_db_path
 from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER, EvalsRepo
 
 
@@ -267,10 +269,6 @@ def test_get_repo_reuses_cached_connection() -> None:
 def test_get_repo_reopens_after_external_db_replacement() -> None:
     """Deleting evals.db while the server runs must not leave the cached
     connection writing to the unlinked ghost inode."""
-    import os
-
-    from ollama_mcp.storage.db import _resolve_db_path
-
     first = get_repo()
     eval_id = first.insert_partial(prompt="before", models=["m"])
     assert first.get(eval_id) is not None

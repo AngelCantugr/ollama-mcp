@@ -14,20 +14,12 @@ from ollama_mcp.errors import ErrorCode, make_error
 from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.paths import PathError
 from ollama_mcp.storage import get_repo
+from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER
 from ollama_mcp.tools import register_tool
 
 _DEFAULT_TIMEOUT_MS = 120_000
 _DEFAULT_MAX_COMPARE_CONCURRENCY = 1
-_TASK_TYPES = {
-    "code",
-    "summary",
-    "explanation",
-    "reasoning",
-    "extraction",
-    "translation",
-    "general",
-    "other",
-}
+_TASK_TYPES = frozenset(TASK_TYPE_ORDER)
 _log = get_logger("ollama_mcp.tools.compare")
 
 
@@ -52,16 +44,7 @@ _log = get_logger("ollama_mcp.tools.compare")
             },
             "task_type": {
                 "type": "string",
-                "enum": [
-                    "code",
-                    "summary",
-                    "explanation",
-                    "reasoning",
-                    "extraction",
-                    "translation",
-                    "general",
-                    "other",
-                ],
+                "enum": list(TASK_TYPE_ORDER),
                 "description": (
                     "Optional taxonomy tag stored on the eval row for later aggregation."
                 ),
