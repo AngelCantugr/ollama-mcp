@@ -63,6 +63,20 @@ async def test_health_happy_path(ollama_mock: MockRouter) -> None:
     assert Path(result["data_dir"]).exists()
 
 
+async def test_health_seeds_model_names_cache(ollama_mock: MockRouter) -> None:
+    """health's tags fetch should prime the TTL cache so a following routing
+    call doesn't re-fetch /api/tags inside the window."""
+    from ollama_mcp import client
+
+    await discovery.health({})
+    tags_calls_after_health = ollama_mock.get("/api/tags").call_count
+
+    names = await client.list_model_names()
+
+    assert names == ["llama3:latest"]
+    assert ollama_mock.get("/api/tags").call_count == tags_calls_after_health
+
+
 async def test_health_reports_routing_model_drift(ollama_mock: MockRouter) -> None:
     """Only llama3:latest is installed in the mock, so every model in the
     bundled routing defaults should be reported missing."""

@@ -1,6 +1,5 @@
 """Work mode tool handlers."""
 
-import os
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -10,6 +9,7 @@ import httpx
 from ollama_mcp import client
 from ollama_mcp.envelope import wrap_untrusted
 from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.tools import register_tool
 
@@ -57,7 +57,7 @@ async def run(arguments: dict[str, Any]) -> dict[str, Any]:
 
     timeout_ms: int
     if timeout_arg is None:
-        timeout_ms = _resolve_timeout_ms()
+        timeout_ms = client.default_timeout_ms()
     elif isinstance(timeout_arg, int) and timeout_arg >= 1:
         timeout_ms = timeout_arg
     else:
@@ -135,31 +135,6 @@ async def run(arguments: dict[str, Any]) -> dict[str, Any]:
         eval_id=None,
     )
     return {"model": model, "response": response, "duration_ms": duration_ms, "status": "ok"}
-
-
-def _resolve_timeout_ms() -> int:
-    raw_timeout_ms = os.environ.get("OLLAMA_TIMEOUT_MS", str(_DEFAULT_TIMEOUT_MS))
-    try:
-        timeout_ms = int(raw_timeout_ms)
-    except ValueError:
-        _log.warning(
-            "Invalid OLLAMA_TIMEOUT_MS value %r; using default %d",
-            raw_timeout_ms,
-            _DEFAULT_TIMEOUT_MS,
-        )
-        return _DEFAULT_TIMEOUT_MS
-    if timeout_ms <= 0:
-        _log.warning(
-            "Non-positive OLLAMA_TIMEOUT_MS value %r; using default %d",
-            raw_timeout_ms,
-            _DEFAULT_TIMEOUT_MS,
-        )
-        return _DEFAULT_TIMEOUT_MS
-    return timeout_ms
-
-
-def _duration_ms(start: float) -> int:
-    return max(1, int(round((time.monotonic() - start) * 1000)))
 
 
 def _invalid_input(start: float, message: str, model: str | None = None) -> dict[str, Any]:

@@ -11,6 +11,7 @@ from typing import Any
 from ollama_mcp import client
 from ollama_mcp.envelope import wrap_untrusted
 from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.paths import PathError
 from ollama_mcp.storage import get_repo
@@ -223,25 +224,7 @@ async def _run_one(
 def _resolve_timeout_ms(timeout_arg: object) -> int:
     if isinstance(timeout_arg, int) and timeout_arg >= 1:
         return timeout_arg
-
-    raw_timeout_ms = os.environ.get("OLLAMA_TIMEOUT_MS", str(_DEFAULT_TIMEOUT_MS))
-    try:
-        timeout_ms = int(raw_timeout_ms)
-    except ValueError:
-        _log.warning(
-            "Invalid OLLAMA_TIMEOUT_MS value %r; using default %d",
-            raw_timeout_ms,
-            _DEFAULT_TIMEOUT_MS,
-        )
-        return _DEFAULT_TIMEOUT_MS
-    if timeout_ms <= 0:
-        _log.warning(
-            "Non-positive OLLAMA_TIMEOUT_MS value %r; using default %d",
-            raw_timeout_ms,
-            _DEFAULT_TIMEOUT_MS,
-        )
-        return _DEFAULT_TIMEOUT_MS
-    return timeout_ms
+    return client.default_timeout_ms()
 
 
 def _resolve_max_concurrency(max_concurrency_arg: object) -> int:
@@ -324,10 +307,6 @@ def _status_from_code(error_code: str) -> str:
     if error_code == ErrorCode.MODEL_TIMEOUT.value:
         return "timeout"
     return "error"
-
-
-def _duration_ms(start: float) -> int:
-    return max(1, int(round((time.monotonic() - start) * 1000)))
 
 
 def _error_payload(code: ErrorCode, message: str) -> dict[str, Any]:

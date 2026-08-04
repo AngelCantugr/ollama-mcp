@@ -157,7 +157,7 @@ Canonical reachability probe. Pings Ollama (with a short probe timeout, never th
 }
 ```
 
-The `routing_models_*` fields are omitted when Ollama is unreachable or the routing config cannot be read — the health call itself never fails over them.
+The `routing_models_*` fields are omitted whenever the tags probe fails (unreachable **or** timed out) or the routing config cannot be read — the health call itself never fails over them.
 
 ---
 
@@ -249,6 +249,8 @@ Claude reasons over a `compare` result and writes scores back. This is the expli
 
 Fully autonomous variant. Runs `compare` internally, then asks a designated local model to score the outputs. Useful when Claude isn't in the loop.
 
+Judging requires a real comparison: at least 2 candidate models must succeed, or the call fails (an unopposed "winner" would pollute win-rate insights). The judge must score **every** successful candidate — partial score sets, or scores referencing models outside the comparison, are rejected (`INVALID_INPUT`). Score `reasoning` strings are returned inside the untrusted envelope.
+
 ```python
 # Input:
 {
@@ -285,7 +287,7 @@ Fully autonomous variant. Runs `compare` internally, then asks a designated loca
 }
 ```
 
-`missing_models` lists configured models absent from `/api/tags` (best-effort annotation; omitted entirely when Ollama is unreachable).
+`missing_models` lists configured models absent from `/api/tags` (best-effort annotation; omitted entirely whenever the tags probe fails — unreachable or timed out).
 
 > Note: `fast` is a constraint, not a task. It moves under `tier_overrides`. Callers can pass `tier: "fast"` to `route` to bias toward the fast model for any task.
 
@@ -545,6 +547,7 @@ Runtime data (the SQLite DB, exports) lives under `${DATA_DIR}` (default `~/.oll
 - Structured JSON logging to **stderr** (stdout is reserved for MCP protocol — never log there)
 - `LOG_LEVEL` env var (`debug` | `info` | `warn` | `error`, default `info`)
 - Per-tool-call log line: `{tool, duration_ms, model, status, error_code, eval_id?}`
+- `status` is one of `ok` | `error` | `partial` (`partial` = the call succeeded but a best-effort side write failed, e.g. `update_routing_rule`'s history insert); `duration_ms` is floored at 1 so latency aggregation never sees zero rows
 - `--debug` flag dumps raw Ollama request/response bodies (off by default)
 - No metrics endpoint in v1 — `evals.db` is the metrics store; query it with `export_evals`
 

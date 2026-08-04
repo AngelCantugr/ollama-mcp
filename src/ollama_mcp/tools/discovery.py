@@ -75,7 +75,7 @@ async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
     validation_error = _validate_empty_object(arguments)
     if validation_error:
         error_code = _error_code(validation_error)
-        status = error_code or "INVALID_INPUT"
+        status = "error"
         log_tool_call(
             tool="list_models",
             duration_ms=(time.perf_counter() - start) * 1000,
@@ -86,12 +86,14 @@ async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
         )
         return validation_error
 
-    payload = await client.list_tags()
+    # Same probe timeout as health: /api/tags is a metadata call and must not
+    # wait out the inference timeout against a wedged Ollama.
+    payload = await client.list_tags(timeout_ms=client.PROBE_TIMEOUT_MS)
     payload_error_code = _error_code(payload)
     if payload_error_code is not None:
         response = payload
         error_code = payload_error_code
-        status = payload_error_code
+        status = "error"
     else:
         raw_models = payload.get("models", [])
         models: list[dict[str, str]] = []
@@ -134,7 +136,7 @@ async def health(arguments: dict[str, Any]) -> dict[str, Any]:
     validation_error = _validate_empty_object(arguments)
     if validation_error:
         error_code = _error_code(validation_error)
-        status = error_code or "INVALID_INPUT"
+        status = "error"
         log_tool_call(
             tool="health",
             duration_ms=(time.perf_counter() - start) * 1000,
@@ -181,6 +183,9 @@ async def health(arguments: dict[str, Any]) -> dict[str, Any]:
     # _load_routing_config normalizes to).
     if tags_error_code is None:
         installed = client.extract_model_names(tags_response)
+        # Share the fresh fetch with the routing tools' TTL cache — a
+        # health → get_routing_config sequence should cost one tags request.
+        client.seed_model_names_cache(installed)
         with suppress(ValueError, paths.PathError, OSError):
             missing = missing_models(_load_routing_config(), installed)
             response["routing_models_available"] = not missing

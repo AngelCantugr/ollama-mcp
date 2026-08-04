@@ -66,6 +66,16 @@ def get_logger(name: str) -> logging.Logger:
     return logger
 
 
+def duration_ms(start: float) -> int:
+    """Monotonic elapsed milliseconds, floored at 1.
+
+    The floor is an observability convention: a log row must never show a
+    zero duration, and every tool must apply the same rule so latency
+    aggregation over the tool-call log compares like with like.
+    """
+    return max(1, int(round((time.monotonic() - start) * 1000)))
+
+
 def log_tool_call(
     tool: str,
     duration_ms: float,

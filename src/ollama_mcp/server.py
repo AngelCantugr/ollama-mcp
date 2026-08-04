@@ -80,8 +80,12 @@ async def _main() -> None:
             await app.run(read_stream, write_stream, init_opts)
     finally:
         # The connection is WAL-mode; an explicit close runs the checkpoint so
-        # evals.db-wal/-shm don't outlive a normal shutdown.
-        close_cached_connection()
+        # evals.db-wal/-shm don't outlive a normal shutdown. A close failure
+        # must not replace whatever exception ended app.run.
+        try:
+            close_cached_connection()
+        except Exception:
+            _log.error("failed to close cached DB connection at shutdown", exc_info=True)
 
 
 def main() -> None:

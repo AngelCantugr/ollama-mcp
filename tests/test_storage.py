@@ -266,6 +266,17 @@ def test_get_repo_reuses_cached_connection() -> None:
     assert first._conn is second._conn
 
 
+def test_get_repo_evicts_poisoned_cached_connection() -> None:
+    """A cached connection that fails the liveness probe (e.g. closed or
+    corrupted in place) must be evicted and reopened, not served forever."""
+    first = get_repo()
+    first._conn.close()  # poison the cached handle without touching the file
+
+    second = get_repo()
+    assert second._conn is not first._conn
+    assert second.insert_partial(prompt="after poison", models=["m"])
+
+
 def test_get_repo_reopens_after_external_db_replacement() -> None:
     """Deleting evals.db while the server runs must not leave the cached
     connection writing to the unlinked ghost inode."""

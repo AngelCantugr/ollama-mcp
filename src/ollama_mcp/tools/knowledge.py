@@ -17,7 +17,9 @@ from ollama_mcp.storage import get_repo
 from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER, EvalRow
 from ollama_mcp.tools import register_tool
 
-_TASK_TYPE_ENUM = TASK_TYPE_ORDER
+# Copy, not alias: the published MCP schema must not hand out a reference
+# through which the shared task-type list could be mutated.
+_TASK_TYPE_ENUM = list(TASK_TYPE_ORDER)
 _ALTERNATIVE_LIMIT = 3
 
 _CLASSIFICATION_RULES: dict[str, list[str]] = {

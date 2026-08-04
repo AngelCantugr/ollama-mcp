@@ -153,7 +153,14 @@ def get_repo() -> EvalsRepo:
         and _CACHED_CONN.path == db_path
         and _CACHED_CONN.identity == identity
     ):
-        return EvalsRepo(_CACHED_CONN.conn)
+        # Liveness probe: a poisoned handle (in-place corruption keeps the
+        # same inode; a stray close leaves a dead object) must be evicted
+        # and reopened, not served forever as retryable DB_ERRORs.
+        try:
+            _CACHED_CONN.conn.execute("SELECT 1")
+            return EvalsRepo(_CACHED_CONN.conn)
+        except sqlite3.Error:
+            _log.warning("cached DB connection failed liveness probe; reopening")
 
     close_cached_connection()
     conn = _open_connection(db_path)
@@ -167,8 +174,14 @@ def get_repo() -> EvalsRepo:
 
 
 def close_cached_connection() -> None:
-    """Close and drop the cached connection (tests, shutdown)."""
+    """Close and drop the cached connection (tests, shutdown).
+
+    The cache slot is cleared even if close() raises — a half-closed
+    connection must never be served to the next get_repo() call.
+    """
     global _CACHED_CONN
     if _CACHED_CONN is not None:
-        _CACHED_CONN.conn.close()
-        _CACHED_CONN = None
+        try:
+            _CACHED_CONN.conn.close()
+        finally:
+            _CACHED_CONN = None

@@ -16,6 +16,7 @@ import jsonschema  # type: ignore[import-untyped]
 from ollama_mcp import client, paths
 from ollama_mcp.envelope import wrap_untrusted
 from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.storage import get_repo
 from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER, EvalRow
@@ -136,7 +137,7 @@ async def route(arguments: dict[str, Any]) -> dict[str, Any]:
             include_duration=True,
         )
 
-    timeout_ms = timeout_arg if isinstance(timeout_arg, int) else _resolve_timeout_ms()
+    timeout_ms = timeout_arg if isinstance(timeout_arg, int) else client.default_timeout_ms()
 
     try:
         config = _load_routing_config()
@@ -460,16 +461,6 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
         _log.error("routing_history insert failed after config write: %s", exc)
         history_error = f"routing.json updated, but recording routing_history failed: {exc}"
 
-    # The structured tool-call log is the observability contract — a lost
-    # history row must be discoverable there, not only in a free-text line.
-    log_tool_call(
-        tool="update_routing_rule",
-        duration_ms=_duration_ms(start),
-        model=model,
-        status="ok" if history_error is None else "partial",
-        error_code=None if history_error is None else ErrorCode.DB_ERROR.value,
-        eval_id=None,
-    )
     result: dict[str, Any] = {
         "updated": True,
         "previous_model": previous_model,
@@ -482,6 +473,18 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
     installed = await client.list_model_names()
     if installed is not None and not client.model_available(model, installed):
         result["warning"] = f"model {model!r} is not currently pulled (ollama pull {model})"
+
+    # The structured tool-call log is the observability contract — a lost
+    # history row must be discoverable there (status "partial"), and the
+    # logged duration must include the availability probe above.
+    log_tool_call(
+        tool="update_routing_rule",
+        duration_ms=_duration_ms(start),
+        model=model,
+        status="ok" if history_error is None else "partial",
+        error_code=None if history_error is None else ErrorCode.DB_ERROR.value,
+        eval_id=None,
+    )
     return result
 
 
@@ -828,10 +831,6 @@ def _is_better_candidate(left: dict[str, Any], right: dict[str, Any]) -> bool:
     return str(left["model"]) < str(right["model"])
 
 
-def _resolve_timeout_ms() -> int:
-    return client.default_timeout_ms()
-
-
 def _extract_error(payload: dict[str, Any]) -> dict[str, str] | None:
     raw = payload.get("error")
     if not isinstance(raw, dict):
@@ -878,10 +877,6 @@ def _error_result(
     if include_duration:
         payload["duration_ms"] = duration_ms
     return payload
-
-
-def _duration_ms(start: float) -> int:
-    return max(1, int(round((time.monotonic() - start) * 1000)))
 
 
 def _invalidate_cache() -> None:
