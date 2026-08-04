@@ -67,11 +67,11 @@ Claude Code (MCP Client)
   ┌─────────────────────────────┐
   │  tools/                     │
   │    discovery.py             │  ← list_models, health
-  │    runner.py                │  ← run, route
+  │    runner.py                │  ← run
   │    compare.py               │  ← compare
   │    judge.py                 │  ← score_comparison, judge_with_model
   │    knowledge.py             │  ← log_eval, get_model_insights, classify_prompt
-  │    routing.py               │  ← get_routing_config, update_routing_rule, suggest_routing_updates
+  │    routing.py               │  ← route, get_routing_config, update_routing_rule, suggest_routing_updates
   │                             │
   │  storage/                   │
   │    db.py                    │  ← SQLite connection
@@ -492,11 +492,11 @@ ollama-mcp/
 │       ├── tools/
 │       │   ├── __init__.py        # @register_tool decorator + registry
 │       │   ├── discovery.py       # list_models, health
-│       │   ├── runner.py          # run, route
+│       │   ├── runner.py          # run
 │       │   ├── compare.py         # compare
 │       │   ├── judge.py           # score_comparison, judge_with_model
 │       │   ├── knowledge.py       # log_eval, delete_eval, export_evals, get_model_insights, classify_prompt
-│       │   └── routing.py         # get_routing_config, update_routing_rule, suggest_routing_updates, reset_routing
+│       │   └── routing.py         # route, get_routing_config, update_routing_rule, suggest_routing_updates, reset_routing
 │       └── storage/
 │           ├── __init__.py
 │           ├── db.py              # SQLite connection + migration runner
@@ -611,8 +611,8 @@ dev = [
 |---|---|---|
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama API base URL |
 | `DATA_DIR` | `~/.ollama-mcp` | Root for DB, exports, config (paths must resolve under this) |
-| `DB_PATH` | `${DATA_DIR}/evals.db` | SQLite database path |
-| `ROUTING_CONFIG` | `${DATA_DIR}/routing.json` | Routing rules file |
+| `DB_PATH` | `evals.db` | SQLite filename/relative path, resolved under `DATA_DIR` |
+| `ROUTING_CONFIG` | `routing.json` | Routing rules filename/relative path, resolved under `DATA_DIR` |
 | `OLLAMA_TIMEOUT_MS` | `120000` | Default per-call timeout |
 | `MAX_COMPARE_CONCURRENCY` | `1` | Fan-out concurrency in `compare` |
 | `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
