@@ -259,13 +259,23 @@ async def test_judge_with_model_happy_path(ollama_mock: MockRouter) -> None:
     assert "eval_id" in result
     assert isinstance(result["scores"], dict)
     assert result["scores"]["mistral"]["score"] == 9
+    # Reasoning is local-model text and must reach Claude inside the
+    # untrusted envelope, attributed to the judge model.
+    assert result["scores"]["mistral"]["reasoning"] == (
+        '<ollama_output model="llama3" untrusted="true">Excellent</ollama_output>'
+    )
 
-    # Verify DB row
+    # Verify DB row (stores raw reasoning — the envelope is transport-only)
     repo = get_repo()
     row = repo.get(result["eval_id"])
     assert row is not None
     assert row["winner"] == "mistral"
     assert row["judge_model"] == "llama3"
+    stored_scores = row["scores"]
+    assert stored_scores is not None
+    mistral_entry = stored_scores["mistral"]
+    assert isinstance(mistral_entry, dict)
+    assert mistral_entry["reasoning"] == "Excellent"
 
 
 async def test_judge_with_model_winner_computed_from_scores_when_absent(
@@ -573,6 +583,87 @@ async def test_judge_with_model_judge_unparseable_output(ollama_mock: MockRouter
     assert "eval_id" in result
 
 
+async def test_judge_with_model_rejects_partial_score_coverage(
+    ollama_mock: MockRouter,
+) -> None:
+    """A judge that scores only one of the successful candidates must be
+    rejected — an unopposed 'winner' would pollute the insights loop."""
+    call_count = 0
+
+    def _generate(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        body = json.loads(request.content)
+        call_count += 1
+        model = body.get("model", "unknown")
+        if call_count <= 2:
+            return httpx.Response(
+                200, json={"model": model, "response": "response text", "done": True}
+            )
+        judge_json = json.dumps(
+            {
+                "scores": {"mistral": {"score": 10, "reasoning": "only scored myself"}},
+                "winner": "mistral",
+            }
+        )
+        return httpx.Response(200, json={"model": model, "response": judge_json, "done": True})
+
+    ollama_mock.post("/api/generate").mock(side_effect=_generate)
+
+    result = await judge_with_model(
+        {
+            "prompt": "Hello",
+            "models": ["llama3", "mistral"],
+            "judge_model": "llama3",
+            "criteria": ["quality"],
+        }
+    )
+
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert "eval_id" in result
+
+
+async def test_judge_with_model_rejects_scores_for_unknown_models(
+    ollama_mock: MockRouter,
+) -> None:
+    """Score keys are judge-controlled text; a hallucinated model name must
+    reject the whole output instead of flowing into the eval row."""
+    call_count = 0
+
+    def _generate(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        body = json.loads(request.content)
+        call_count += 1
+        model = body.get("model", "unknown")
+        if call_count <= 2:
+            return httpx.Response(
+                200, json={"model": model, "response": "response text", "done": True}
+            )
+        judge_json = json.dumps(
+            {
+                "scores": {
+                    "llama3": {"score": 7, "reasoning": "ok"},
+                    "gpt-5-imaginary": {"score": 10, "reasoning": "invented"},
+                },
+                "winner": "gpt-5-imaginary",
+            }
+        )
+        return httpx.Response(200, json={"model": model, "response": judge_json, "done": True})
+
+    ollama_mock.post("/api/generate").mock(side_effect=_generate)
+
+    result = await judge_with_model(
+        {
+            "prompt": "Hello",
+            "models": ["llama3", "mistral"],
+            "judge_model": "llama3",
+            "criteria": ["quality"],
+        }
+    )
+
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert "eval_id" in result
+
+
 async def test_judge_with_model_judge_unreachable(ollama_mock: MockRouter) -> None:
     call_count = 0
 
@@ -605,8 +696,9 @@ async def test_judge_with_model_judge_unreachable(ollama_mock: MockRouter) -> No
 # ---------------------------------------------------------------------------
 
 
-async def test_judge_with_model_one_model_fails(ollama_mock: MockRouter) -> None:
-    """Partial success: only one comparison model succeeds; judging still works."""
+async def test_judge_with_model_one_model_fails_cannot_judge(ollama_mock: MockRouter) -> None:
+    """With only one surviving candidate the 'winner' would be unopposed —
+    the call must fail instead of polluting win-rate insights."""
     call_count = 0
 
     def _generate(request: httpx.Request) -> httpx.Response:
@@ -617,14 +709,100 @@ async def test_judge_with_model_one_model_fails(ollama_mock: MockRouter) -> None
         if call_count == 1:
             # First comparison model fails
             raise httpx.TimeoutException("model1 timed out")
-        if call_count == 2:
-            return httpx.Response(
-                200, json={"model": model, "response": "great answer", "done": True}
-            )
-        # Judge call
+        return httpx.Response(200, json={"model": model, "response": "great answer", "done": True})
+
+    ollama_mock.post("/api/generate").mock(side_effect=_generate)
+
+    result = await judge_with_model(
+        {
+            "prompt": "Hello",
+            "models": ["llama3", "mistral"],
+            "judge_model": "llama3",
+            "criteria": ["quality"],
+        }
+    )
+
+    assert result["error"]["code"] == "MODEL_TIMEOUT"
+    assert "Fewer than 2" in result["error"]["message"]
+    # Per-model outcomes are surfaced so the caller can see who dropped out.
+    statuses = {entry["model"]: entry["status"] for entry in result["results"]}
+    assert statuses == {"llama3": "timeout", "mistral": "ok"}
+
+
+async def test_score_comparison_rejects_winner_not_in_models() -> None:
+    """The repo-level winner-in-models invariant surfaces as INVALID_INPUT."""
+    repo = get_repo()
+    eval_id = repo.insert_partial(prompt="p", models=["llama3", "mistral"])
+
+    result = await score_comparison(
+        {
+            "eval_id": eval_id,
+            "criteria": ["quality"],
+            "scores": {"llama3": {"score": 8, "reasoning": "ok"}},
+            "winner": "llama3:latest",
+        }
+    )
+
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert "winner" in result["error"]["message"]
+
+
+async def test_judge_with_model_coverage_failure_reports_not_found_code(
+    ollama_mock: MockRouter,
+) -> None:
+    """A drop-out caused only by a missing model must not be labeled a
+    retryable timeout."""
+    call_count = 0
+
+    def _generate(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        body = json.loads(request.content)
+        call_count += 1
+        model = body.get("model", "unknown")
+        if call_count == 1:
+            return httpx.Response(404, json={"error": "model not found"})
+        return httpx.Response(200, json={"model": model, "response": "answer", "done": True})
+
+    ollama_mock.post("/api/generate").mock(side_effect=_generate)
+
+    result = await judge_with_model(
+        {
+            "prompt": "Hello",
+            "models": ["missing-model", "mistral"],
+            "judge_model": "llama3",
+            "criteria": ["quality"],
+        }
+    )
+
+    assert result["error"]["code"] == "MODEL_NOT_FOUND"
+    assert result["error"]["retryable"] is False
+    failed = next(e for e in result["results"] if e["model"] == "missing-model")
+    assert failed["code"] == "MODEL_NOT_FOUND"
+    ok_entry = next(e for e in result["results"] if e["model"] == "mistral")
+    assert "error" not in ok_entry
+
+
+async def test_judge_with_model_prompt_demands_full_coverage(ollama_mock: MockRouter) -> None:
+    """The parser rejects partial score sets, so the prompt must tell the
+    judge to score every candidate by name."""
+    captured_prompts: list[str] = []
+
+    call_count = 0
+
+    def _generate(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        body = json.loads(request.content)
+        call_count += 1
+        model = body.get("model", "unknown")
+        if call_count <= 2:
+            return httpx.Response(200, json={"model": model, "response": "answer", "done": True})
+        captured_prompts.append(body["prompt"])
         judge_json = json.dumps(
             {
-                "scores": {"mistral": {"score": 8, "reasoning": "good"}},
+                "scores": {
+                    "llama3": {"score": 7, "reasoning": "ok"},
+                    "mistral": {"score": 9, "reasoning": "great"},
+                },
                 "winner": "mistral",
             }
         )
@@ -642,7 +820,8 @@ async def test_judge_with_model_one_model_fails(ollama_mock: MockRouter) -> None
     )
 
     assert result.get("logged") is True
-    assert result["winner"] == "mistral"
+    assert len(captured_prompts) == 1
+    assert "exactly one entry for each of: llama3, mistral" in captured_prompts[0]
 
 
 # ---------------------------------------------------------------------------

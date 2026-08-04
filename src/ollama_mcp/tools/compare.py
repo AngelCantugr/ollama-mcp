@@ -10,23 +10,16 @@ from typing import Any
 
 from ollama_mcp import client
 from ollama_mcp.envelope import wrap_untrusted
-from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.errors import ErrorCode, extract_error, make_error, status_from_code
+from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import get_logger, log_tool_call
+from ollama_mcp.paths import PathError
 from ollama_mcp.storage import get_repo
+from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER
 from ollama_mcp.tools import register_tool
 
-_DEFAULT_TIMEOUT_MS = 120_000
 _DEFAULT_MAX_COMPARE_CONCURRENCY = 1
-_TASK_TYPES = {
-    "code",
-    "summary",
-    "explanation",
-    "reasoning",
-    "extraction",
-    "translation",
-    "general",
-    "other",
-}
+_TASK_TYPES = frozenset(TASK_TYPE_ORDER)
 _log = get_logger("ollama_mcp.tools.compare")
 
 
@@ -51,16 +44,7 @@ _log = get_logger("ollama_mcp.tools.compare")
             },
             "task_type": {
                 "type": "string",
-                "enum": [
-                    "code",
-                    "summary",
-                    "explanation",
-                    "reasoning",
-                    "extraction",
-                    "translation",
-                    "general",
-                    "other",
-                ],
+                "enum": list(TASK_TYPE_ORDER),
                 "description": (
                     "Optional taxonomy tag stored on the eval row for later aggregation."
                 ),
@@ -108,8 +92,10 @@ async def compare(arguments: dict[str, Any]) -> dict[str, Any]:
     timeout_ms = _resolve_timeout_ms(arguments.get("timeout_ms"))
     max_concurrency = _resolve_max_concurrency(arguments.get("max_concurrency"))
 
-    repo = get_repo()
+    # get_repo() can raise PathError/OSError (unwritable DATA_DIR) — it must
+    # sit inside the try so failures become envelopes, not MCP-stream leaks.
     try:
+        repo = get_repo()
         eval_id = repo.insert_partial(
             prompt=prompt,
             models=models,
@@ -127,7 +113,7 @@ async def compare(arguments: dict[str, Any]) -> dict[str, Any]:
             eval_id=None,
         )
         return payload
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, PathError, OSError) as exc:
         payload = _error_payload(
             ErrorCode.DB_ERROR, f"Database error while creating eval row: {exc}"
         )
@@ -193,27 +179,14 @@ async def _run_one(
         result = await client.generate(model=model, prompt=prompt, timeout_ms=timeout_ms)
         duration_ms = _duration_ms(start)
 
-        if "error" in result:
-            error = result.get("error")
-            if not isinstance(error, dict):
-                error = make_error(
-                    ErrorCode.OLLAMA_UNREACHABLE, "Unexpected error format from Ollama client"
-                )["error"]
-
-            code = error.get("code")
-            message = error.get("message")
-            code_str = code if isinstance(code, str) else ErrorCode.OLLAMA_UNREACHABLE.value
-            message_str = (
-                message
-                if isinstance(message, str)
-                else "Unexpected error format from Ollama client"
-            )
+        detail = extract_error(result)
+        if detail is not None:
             return {
                 "model": model,
                 "response": "",
                 "duration_ms": duration_ms,
-                "status": _status_from_code(code_str),
-                "error": message_str,
+                "status": status_from_code(detail["code"]),
+                "error": detail["message"],
             }
 
         raw_response = result.get("response")
@@ -237,25 +210,7 @@ async def _run_one(
 def _resolve_timeout_ms(timeout_arg: object) -> int:
     if isinstance(timeout_arg, int) and timeout_arg >= 1:
         return timeout_arg
-
-    raw_timeout_ms = os.environ.get("OLLAMA_TIMEOUT_MS", str(_DEFAULT_TIMEOUT_MS))
-    try:
-        timeout_ms = int(raw_timeout_ms)
-    except ValueError:
-        _log.warning(
-            "Invalid OLLAMA_TIMEOUT_MS value %r; using default %d",
-            raw_timeout_ms,
-            _DEFAULT_TIMEOUT_MS,
-        )
-        return _DEFAULT_TIMEOUT_MS
-    if timeout_ms <= 0:
-        _log.warning(
-            "Non-positive OLLAMA_TIMEOUT_MS value %r; using default %d",
-            raw_timeout_ms,
-            _DEFAULT_TIMEOUT_MS,
-        )
-        return _DEFAULT_TIMEOUT_MS
-    return timeout_ms
+    return client.default_timeout_ms()
 
 
 def _resolve_max_concurrency(max_concurrency_arg: object) -> int:
@@ -332,16 +287,6 @@ def _validate_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
         )
 
     return None
-
-
-def _status_from_code(error_code: str) -> str:
-    if error_code == ErrorCode.MODEL_TIMEOUT.value:
-        return "timeout"
-    return "error"
-
-
-def _duration_ms(start: float) -> int:
-    return max(1, int(round((time.monotonic() - start) * 1000)))
 
 
 def _error_payload(code: ErrorCode, message: str) -> dict[str, Any]:

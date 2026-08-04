@@ -6,12 +6,14 @@ import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ollama_mcp import client, paths
 from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import log_tool_call
 from ollama_mcp.tools import register_tool
+from ollama_mcp.tools.routing import _load_routing_config, missing_models
 
 _EMPTY_OBJECT_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}, "required": []}
 _HEALTH_PROBE_PREFIX = ".health-probe-"
@@ -66,18 +68,18 @@ def _extract_family(item: dict[str, Any]) -> str:
     input_schema=_EMPTY_OBJECT_SCHEMA,
 )
 async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
-    start = time.perf_counter()
+    start = time.monotonic()
     response: dict[str, Any]
-    status = "ok"
+    status: Literal["ok", "error"] = "ok"
     error_code: str | None = None
 
     validation_error = _validate_empty_object(arguments)
     if validation_error:
         error_code = _error_code(validation_error)
-        status = error_code or "INVALID_INPUT"
+        status = "error"
         log_tool_call(
             tool="list_models",
-            duration_ms=(time.perf_counter() - start) * 1000,
+            duration_ms=_duration_ms(start),
             model=None,
             status=status,
             error_code=error_code,
@@ -85,12 +87,14 @@ async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
         )
         return validation_error
 
-    payload = await client.list_tags()
+    # Same probe timeout as health: /api/tags is a metadata call and must not
+    # wait out the inference timeout against a wedged Ollama.
+    payload = await client.list_tags(timeout_ms=client.PROBE_TIMEOUT_MS)
     payload_error_code = _error_code(payload)
     if payload_error_code is not None:
         response = payload
         error_code = payload_error_code
-        status = payload_error_code
+        status = "error"
     else:
         raw_models = payload.get("models", [])
         models: list[dict[str, str]] = []
@@ -111,7 +115,7 @@ async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
 
     log_tool_call(
         tool="list_models",
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status=status,
         error_code=error_code,
@@ -126,17 +130,17 @@ async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
     input_schema=_EMPTY_OBJECT_SCHEMA,
 )
 async def health(arguments: dict[str, Any]) -> dict[str, Any]:
-    start = time.perf_counter()
-    status = "ok"
+    start = time.monotonic()
+    status: Literal["ok", "error"] = "ok"
     error_code: str | None = None
 
     validation_error = _validate_empty_object(arguments)
     if validation_error:
         error_code = _error_code(validation_error)
-        status = error_code or "INVALID_INPUT"
+        status = "error"
         log_tool_call(
             tool="health",
-            duration_ms=(time.perf_counter() - start) * 1000,
+            duration_ms=_duration_ms(start),
             model=None,
             status=status,
             error_code=error_code,
@@ -147,7 +151,9 @@ async def health(arguments: dict[str, Any]) -> dict[str, Any]:
     data_dir = paths.get_data_dir()
 
     ollama_status = "ok"
-    tags_response = await client.list_tags()
+    # health is a liveness probe — it must answer fast, not wait out the full
+    # inference timeout against a wedged Ollama.
+    tags_response = await client.list_tags(timeout_ms=client.PROBE_TIMEOUT_MS)
     tags_error_code = _error_code(tags_response)
     if tags_error_code == ErrorCode.OLLAMA_UNREACHABLE.value:
         ollama_status = "unreachable"
@@ -166,10 +172,29 @@ async def health(arguments: dict[str, Any]) -> dict[str, Any]:
             with suppress(OSError):
                 probe_path.unlink(missing_ok=True)
 
-    response = {"ollama": ollama_status, "db": db_status, "data_dir": str(data_dir)}
+    response: dict[str, Any] = {
+        "ollama": ollama_status,
+        "db": db_status,
+        "data_dir": str(data_dir),
+    }
+
+    # Best-effort config/reality drift check: are the models routing.json
+    # references actually pulled? Reuses the tags response fetched above and
+    # never fails the health call itself (suppress covers every failure mode
+    # _load_routing_config normalizes to).
+    if tags_error_code is None:
+        installed = client.extract_model_names(tags_response)
+        # Share the fresh fetch with the routing tools' TTL cache — a
+        # health → get_routing_config sequence should cost one tags request.
+        client.seed_model_names_cache(installed)
+        with suppress(ValueError, paths.PathError, OSError):
+            missing = missing_models(_load_routing_config(), installed)
+            response["routing_models_available"] = not missing
+            response["routing_models_missing"] = missing
+
     log_tool_call(
         tool="health",
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status=status,
         error_code=error_code,

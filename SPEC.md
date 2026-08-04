@@ -67,11 +67,11 @@ Claude Code (MCP Client)
   ┌─────────────────────────────┐
   │  tools/                     │
   │    discovery.py             │  ← list_models, health
-  │    runner.py                │  ← run, route
+  │    runner.py                │  ← run
   │    compare.py               │  ← compare
   │    judge.py                 │  ← score_comparison, judge_with_model
   │    knowledge.py             │  ← log_eval, get_model_insights, classify_prompt
-  │    routing.py               │  ← get_routing_config, update_routing_rule, suggest_routing_updates
+  │    routing.py               │  ← route, get_routing_config, update_routing_rule, suggest_routing_updates
   │                             │
   │  storage/                   │
   │    db.py                    │  ← SQLite connection
@@ -111,6 +111,8 @@ All tools share a uniform error contract. On error a tool returns:
 { "error": { "code": "OLLAMA_UNREACHABLE", "message": "...", "retryable": true } }
 ```
 
+Error responses may carry contextual siblings beside `error` — `duration_ms`, `eval_id` (when a partial eval row was already created), and `judge_with_model`'s per-candidate `results`. The presence of `error` is the failure discriminator; siblings never change that.
+
 | Code | Meaning | Retryable |
 |---|---|---|
 | `OLLAMA_UNREACHABLE` | Ollama REST API is down or unreachable | yes |
@@ -120,6 +122,8 @@ All tools share a uniform error contract. On error a tool returns:
 | `DB_ERROR` | SQLite read/write failed | maybe |
 
 `route` falls back to the configured `default` model on `MODEL_NOT_FOUND` and surfaces `matched_rule: "fallback"`.
+
+Unhandled internal exceptions (bugs) also surface under `DB_ERROR` but always carry `retryable: false` — a deterministic failure must not invite retries. The 5-code set is deliberately closed; internal errors are distinguishable by the `"internal error in tool ..."` message prefix.
 
 ---
 
@@ -144,12 +148,18 @@ Returns all models currently pulled in Ollama. Includes `digest` and `family` fo
 
 #### `health`
 
-Canonical reachability probe. Pings Ollama and confirms DB writability.
+Canonical reachability probe. Pings Ollama (with a short probe timeout, never the full inference timeout) and confirms DB writability. When Ollama is reachable, also reports config/reality drift: whether every model referenced by `routing.json` is actually pulled.
 
 ```python
 # Output:
-{ "ollama": "ok", "db": "ok", "data_dir": "/Users/.../.ollama-mcp" }
+{
+  "ollama": "ok", "db": "ok", "data_dir": "/Users/.../.ollama-mcp",
+  "routing_models_available": false,
+  "routing_models_missing": ["deepseek-r1:32b"]
+}
 ```
+
+The `routing_models_*` fields are omitted whenever the tags probe fails (unreachable **or** timed out) or the routing config cannot be read — the health call itself never fails over them.
 
 ---
 
@@ -241,6 +251,8 @@ Claude reasons over a `compare` result and writes scores back. This is the expli
 
 Fully autonomous variant. Runs `compare` internally, then asks a designated local model to score the outputs. Useful when Claude isn't in the loop.
 
+Judging requires a real comparison: at least 2 candidate models must succeed, or the call fails (an unopposed "winner" would pollute win-rate insights). That failure response carries a `results` array beside the `error` envelope — `{model, status, code?, error?}` per candidate — so the caller can see who dropped out; the summary `error.code` prefers a retryable cause (`MODEL_TIMEOUT`/`OLLAMA_UNREACHABLE`) and reports `MODEL_NOT_FOUND` only when every drop-out was a missing model. The judge must score **every** successful candidate — partial score sets, or scores referencing models outside the comparison, are rejected (`INVALID_INPUT`). Score `reasoning` strings are returned inside the untrusted envelope.
+
 ```python
 # Input:
 {
@@ -270,23 +282,29 @@ Fully autonomous variant. Runs `compare` internally, then asks a designated loca
 ```python
 # Output:
 {
-  "rules": { "code": "codellama", "summary": "mistral", "general": "llama3" },
-  "tier_overrides": { "fast": "phi4" },
-  "default": "llama3"
+  "rules": { "code": "qwen3-coder:30b", "summary": "gemma4:26b", "general": "qwen3-coder:30b" },
+  "tier_overrides": { "fast": "qwen3:8b" },
+  "default": "qwen3-coder:30b",
+  "missing_models": []
 }
 ```
+
+`missing_models` lists configured models absent from `/api/tags` (best-effort annotation; omitted entirely whenever the tags probe fails — unreachable or timed out).
 
 > Note: `fast` is a constraint, not a task. It moves under `tier_overrides`. Callers can pass `tier: "fast"` to `route` to bias toward the fast model for any task.
 
 #### `update_routing_rule`
 
-Append-only writes; previous mapping is preserved in `routing_history`.
+Append-only writes; the previous mapping is recorded in `routing_history` on a best-effort basis: the config write is atomic and authoritative, and if the history insert then fails the call still succeeds (`updated: true`) with a `history_error` field — callers must NOT retry, since the rule is already applied and a retry would record a bogus no-op transition. Such calls are logged with `status: "partial"` in the tool-call log. A `warning` field flags a model that is not currently pulled.
 
 ```python
 # Input:
 { "task": "summary", "model": "phi4", "reason": "faster and scores equally on clarity" }
 # Output:
-{ "updated": true, "previous_model": "mistral", "new_model": "phi4" }
+{ "updated": true, "previous_model": "gemma4:26b", "new_model": "phi4" }
+# Output (partial success):
+{ "updated": true, "previous_model": "gemma4:26b", "new_model": "phi4",
+  "history_error": "routing.json updated, but recording routing_history failed: ..." }
 ```
 
 #### `suggest_routing_updates`
@@ -492,11 +510,11 @@ ollama-mcp/
 │       ├── tools/
 │       │   ├── __init__.py        # @register_tool decorator + registry
 │       │   ├── discovery.py       # list_models, health
-│       │   ├── runner.py          # run, route
+│       │   ├── runner.py          # run
 │       │   ├── compare.py         # compare
 │       │   ├── judge.py           # score_comparison, judge_with_model
 │       │   ├── knowledge.py       # log_eval, delete_eval, export_evals, get_model_insights, classify_prompt
-│       │   └── routing.py         # get_routing_config, update_routing_rule, suggest_routing_updates, reset_routing
+│       │   └── routing.py         # route, get_routing_config, update_routing_rule, suggest_routing_updates, reset_routing
 │       └── storage/
 │           ├── __init__.py
 │           ├── db.py              # SQLite connection + migration runner
@@ -531,6 +549,7 @@ Runtime data (the SQLite DB, exports) lives under `${DATA_DIR}` (default `~/.oll
 - Structured JSON logging to **stderr** (stdout is reserved for MCP protocol — never log there)
 - `LOG_LEVEL` env var (`debug` | `info` | `warn` | `error`, default `info`)
 - Per-tool-call log line: `{tool, duration_ms, model, status, error_code, eval_id?}`
+- `status` is one of `ok` | `error` | `partial` (`partial` = the call succeeded but a best-effort side write failed, e.g. `update_routing_rule`'s history insert); `duration_ms` is floored at 1 so latency aggregation never sees zero rows
 - `--debug` flag dumps raw Ollama request/response bodies (off by default)
 - No metrics endpoint in v1 — `evals.db` is the metrics store; query it with `export_evals`
 
@@ -611,8 +630,8 @@ dev = [
 |---|---|---|
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama API base URL |
 | `DATA_DIR` | `~/.ollama-mcp` | Root for DB, exports, config (paths must resolve under this) |
-| `DB_PATH` | `${DATA_DIR}/evals.db` | SQLite database path |
-| `ROUTING_CONFIG` | `${DATA_DIR}/routing.json` | Routing rules file |
+| `DB_PATH` | `evals.db` | SQLite filename/relative path, resolved under `DATA_DIR` |
+| `ROUTING_CONFIG` | `routing.json` | Routing rules filename/relative path, resolved under `DATA_DIR` |
 | `OLLAMA_TIMEOUT_MS` | `120000` | Default per-call timeout |
 | `MAX_COMPARE_CONCURRENCY` | `1` | Fan-out concurrency in `compare` |
 | `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |

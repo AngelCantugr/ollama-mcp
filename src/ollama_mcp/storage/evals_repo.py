@@ -125,6 +125,17 @@ class EvalsRepo:
         judge_model: str | None,
         notes: str | None = None,
     ) -> None:
+        # Insights count wins by bare winner string — a winner outside the
+        # row's models (typo, 'llama3' vs 'llama3:latest') would silently
+        # corrupt win rates, so the invariant is enforced at this chokepoint
+        # rather than per tool handler.
+        row = self._conn.execute("SELECT models FROM evals WHERE id = ?", (eval_id,)).fetchone()
+        if row is None:
+            raise KeyError(eval_id)
+        models = self._decode_required_str_list(cast(str, row["models"]))
+        if winner not in models:
+            raise ValueError(f"winner {winner!r} is not one of the eval's models {models!r}")
+
         with self._conn:
             cursor = self._conn.execute(
                 """
@@ -163,6 +174,8 @@ class EvalsRepo:
         notes: str | None = None,
     ) -> str:
         self._validate_task_type(task_type)
+        if winner not in models:
+            raise ValueError(f"winner {winner!r} is not one of the eval's models {models!r}")
 
         eval_id = ulid.new().str
         schema_version = self._current_schema_version()
@@ -262,7 +275,9 @@ class EvalsRepo:
             for task_type in TASK_TYPE_ORDER:
                 wins_for_task = wins_by_model_task.get((model, task_type), 0)
                 total_for_task = total_by_model_task.get((model, task_type), 0)
-                if wins_for_task < min_evals or total_for_task == 0:
+                # Gate on evidence volume (evals), not on wins — a model with
+                # 2 wins across 40 evals has plenty of evidence, just a low rate.
+                if total_for_task < min_evals:
                     continue
 
                 task_win_rate = wins_for_task / total_for_task

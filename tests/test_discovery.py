@@ -63,6 +63,41 @@ async def test_health_happy_path(ollama_mock: MockRouter) -> None:
     assert Path(result["data_dir"]).exists()
 
 
+async def test_health_seeds_model_names_cache(ollama_mock: MockRouter) -> None:
+    """health's tags fetch should prime the TTL cache so a following routing
+    call doesn't re-fetch /api/tags inside the window."""
+    from ollama_mcp import client
+
+    await discovery.health({})
+    tags_calls_after_health = ollama_mock.get("/api/tags").call_count
+
+    names = await client.list_model_names()
+
+    assert names == ["llama3:latest"]
+    assert ollama_mock.get("/api/tags").call_count == tags_calls_after_health
+
+
+async def test_health_reports_routing_model_drift(ollama_mock: MockRouter) -> None:
+    """Only llama3:latest is installed in the mock, so every model in the
+    bundled routing defaults should be reported missing."""
+    result = await discovery.health({})
+
+    assert result["routing_models_available"] is False
+    assert "qwen3-coder:30b" in result["routing_models_missing"]
+
+
+async def test_health_omits_routing_drift_when_ollama_unreachable(
+    ollama_mock: MockRouter,
+) -> None:
+    ollama_mock.routes.clear()
+    ollama_mock.get("/api/tags").mock(side_effect=httpx.ConnectError("cannot connect"))
+
+    result = await discovery.health({})
+
+    assert "routing_models_available" not in result
+    assert "routing_models_missing" not in result
+
+
 async def test_health_ollama_unreachable(ollama_mock: MockRouter) -> None:
     ollama_mock.routes.clear()
     ollama_mock.get("/api/tags").mock(side_effect=httpx.ConnectError("cannot connect"))

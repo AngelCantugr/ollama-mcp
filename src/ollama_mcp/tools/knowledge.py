@@ -12,12 +12,15 @@ from typing import Any
 
 from ollama_mcp import paths
 from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import log_tool_call
 from ollama_mcp.storage import get_repo
 from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER, EvalRow
 from ollama_mcp.tools import register_tool
 
-_TASK_TYPE_ENUM = TASK_TYPE_ORDER
+# Copy, not alias: the published MCP schema must not hand out a reference
+# through which the shared task-type list could be mutated.
+_TASK_TYPE_ENUM = list(TASK_TYPE_ORDER)
 _ALTERNATIVE_LIMIT = 3
 
 _CLASSIFICATION_RULES: dict[str, list[str]] = {
@@ -89,7 +92,7 @@ _CSV_FIELDS = [
     },
 )
 async def log_eval(arguments: dict[str, Any]) -> dict[str, Any]:
-    start = time.perf_counter()
+    start = time.monotonic()
 
     required_error = _require_fields(
         arguments, ["prompt", "models", "winner", "criteria", "scores"]
@@ -136,12 +139,12 @@ async def log_eval(arguments: dict[str, Any]) -> dict[str, Any]:
         )
     except ValueError as exc:
         return _error_result("log_eval", start, ErrorCode.INVALID_INPUT, str(exc))
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, paths.PathError, OSError) as exc:
         return _error_result("log_eval", start, ErrorCode.DB_ERROR, str(exc))
 
     log_tool_call(
         tool="log_eval",
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status="ok",
         error_code=None,
@@ -160,7 +163,7 @@ async def log_eval(arguments: dict[str, Any]) -> dict[str, Any]:
     },
 )
 async def delete_eval(arguments: dict[str, Any]) -> dict[str, Any]:
-    start = time.perf_counter()
+    start = time.monotonic()
 
     eval_id = arguments.get("eval_id")
     if not isinstance(eval_id, str) or not eval_id:
@@ -174,12 +177,12 @@ async def delete_eval(arguments: dict[str, Any]) -> dict[str, Any]:
     try:
         repo = get_repo()
         deleted = repo.delete(eval_id)
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, paths.PathError, OSError) as exc:
         return _error_result("delete_eval", start, ErrorCode.DB_ERROR, str(exc))
 
     log_tool_call(
         tool="delete_eval",
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status="ok",
         error_code=None,
@@ -204,7 +207,7 @@ async def delete_eval(arguments: dict[str, Any]) -> dict[str, Any]:
     },
 )
 async def export_evals(arguments: dict[str, Any]) -> dict[str, Any]:
-    start = time.perf_counter()
+    start = time.monotonic()
 
     export_format = arguments.get("format")
     since = arguments.get("since")
@@ -233,7 +236,7 @@ async def export_evals(arguments: dict[str, Any]) -> dict[str, Any]:
 
     try:
         repo = get_repo()
-        rows = repo.list_since(since)
+        rows = repo.list_since(_normalize_since(since) if since is not None else None)
 
         timestamp = _export_timestamp()
         relative_path = f"exports/evals_{timestamp}.{export_format}"
@@ -252,7 +255,7 @@ async def export_evals(arguments: dict[str, Any]) -> dict[str, Any]:
 
     log_tool_call(
         tool="export_evals",
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status="ok",
         error_code=None,
@@ -288,7 +291,7 @@ async def export_evals(arguments: dict[str, Any]) -> dict[str, Any]:
     },
 )
 async def get_model_insights(arguments: dict[str, Any]) -> dict[str, Any]:
-    start = time.perf_counter()
+    start = time.monotonic()
 
     min_evals_arg = arguments.get("min_evals", 3)
     threshold_arg = arguments.get("win_rate_threshold", 0.6)
@@ -321,12 +324,12 @@ async def get_model_insights(arguments: dict[str, Any]) -> dict[str, Any]:
             min_evals=min_evals_arg,
             win_rate_threshold=float(threshold_arg),
         )
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, paths.PathError, OSError) as exc:
         return _error_result("get_model_insights", start, ErrorCode.DB_ERROR, str(exc))
 
     log_tool_call(
         tool="get_model_insights",
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status="ok",
         error_code=None,
@@ -349,7 +352,7 @@ async def get_model_insights(arguments: dict[str, Any]) -> dict[str, Any]:
     },
 )
 async def classify_prompt(arguments: dict[str, Any]) -> dict[str, Any]:
-    start = time.perf_counter()
+    start = time.monotonic()
 
     prompt = arguments.get("prompt")
     if not isinstance(prompt, str):
@@ -376,7 +379,7 @@ async def classify_prompt(arguments: dict[str, Any]) -> dict[str, Any]:
 
     log_tool_call(
         tool="classify_prompt",
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status="ok",
         error_code=None,
@@ -444,6 +447,20 @@ def _looks_like_iso8601(raw: str) -> bool:
     return True
 
 
+def _normalize_since(raw: str) -> str:
+    """Convert an ISO8601 value to SQLite's CURRENT_TIMESTAMP text format.
+
+    Rows store created_at as UTC "YYYY-MM-DD HH:MM:SS". The filter compares
+    lexically, and 'T' sorts above ' ', so a 'T'-separated ISO input would
+    silently exclude same-day rows unless reformatted first. Naive inputs are
+    assumed to already be UTC.
+    """
+    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(UTC)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _write_jsonl(path: Path, rows: list[EvalRow]) -> None:
     with path.open("w", encoding="utf-8") as handle:
         for row in rows:
@@ -492,7 +509,7 @@ def _export_timestamp() -> str:
 def _error_result(tool: str, start: float, code: ErrorCode, message: str) -> dict[str, Any]:
     log_tool_call(
         tool=tool,
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status="error",
         error_code=code.value,

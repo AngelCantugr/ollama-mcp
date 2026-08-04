@@ -16,18 +16,57 @@ import jsonschema  # type: ignore[import-untyped]
 from ollama_mcp import client, paths
 from ollama_mcp.envelope import wrap_untrusted
 from ollama_mcp.errors import ErrorCode, make_error
-from ollama_mcp.logging import log_tool_call
+from ollama_mcp.logging import duration_ms as _duration_ms
+from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.storage import get_repo
 from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER, EvalRow
 from ollama_mcp.tools import register_tool
 
-_DEFAULT_TIMEOUT_MS = 120_000
+_log = get_logger("ollama_mcp.tools.routing")
+
 _DEFAULT_ROUTING_CONFIG = "routing.json"
 _ROUTING_CONFIG_ENV = "ROUTING_CONFIG"
 _TASK_TYPES = frozenset(TASK_TYPE_ORDER)
 
 _CACHED_CONFIG: dict[str, Any] | None = None
 _CACHED_SCHEMA: dict[str, Any] | None = None
+
+
+def _configured_models(config: dict[str, Any]) -> list[str]:
+    """Every model name referenced by the config, deduped, order-preserved."""
+    models: list[str] = []
+    for section in ("rules", "tier_overrides"):
+        entries = config.get(section)
+        if isinstance(entries, dict):
+            models.extend(value for value in entries.values() if isinstance(value, str))
+    default = config.get("default")
+    if isinstance(default, str):
+        models.append(default)
+    return list(dict.fromkeys(models))
+
+
+def missing_models(config: dict[str, Any], installed: list[str]) -> list[str]:
+    """Configured models absent from the installed tag list.
+
+    The single definition of "missing" — health's drift check and the
+    missing_models annotation below must never disagree on it.
+    """
+    return [
+        model
+        for model in _configured_models(config)
+        if not client.model_available(model, installed)
+    ]
+
+
+async def _missing_models(config: dict[str, Any]) -> list[str] | None:
+    """Configured models absent from /api/tags; None when Ollama is unreachable.
+
+    Best-effort decoration — callers must succeed regardless of the answer.
+    """
+    installed = await client.list_model_names()
+    if installed is None:
+        return None
+    return missing_models(config, installed)
 
 
 @register_tool(
@@ -40,19 +79,7 @@ _CACHED_SCHEMA: dict[str, Any] | None = None
         "type": "object",
         "properties": {
             "prompt": {"type": "string"},
-            "task_type": {
-                "type": "string",
-                "enum": [
-                    "code",
-                    "summary",
-                    "explanation",
-                    "reasoning",
-                    "extraction",
-                    "translation",
-                    "general",
-                    "other",
-                ],
-            },
+            "task_type": {"type": "string", "enum": list(TASK_TYPE_ORDER)},
             "tier": {
                 "type": "string",
                 "description": "Optional tier override (e.g. 'fast'). Wins over task_type if set.",
@@ -110,7 +137,7 @@ async def route(arguments: dict[str, Any]) -> dict[str, Any]:
             include_duration=True,
         )
 
-    timeout_ms = timeout_arg if isinstance(timeout_arg, int) else _resolve_timeout_ms()
+    timeout_ms = timeout_arg if isinstance(timeout_arg, int) else client.default_timeout_ms()
 
     try:
         config = _load_routing_config()
@@ -273,6 +300,12 @@ async def get_routing_config(arguments: dict[str, Any]) -> dict[str, Any]:
             model=None,
         )
 
+    # Annotate with configured-but-not-pulled models when Ollama is reachable;
+    # omit the field entirely (never fail) when it isn't.
+    missing = await _missing_models(config)
+    if missing is not None:
+        config["missing_models"] = missing
+
     log_tool_call(
         tool="get_routing_config",
         duration_ms=_duration_ms(start),
@@ -288,7 +321,10 @@ async def get_routing_config(arguments: dict[str, Any]) -> dict[str, Any]:
     name="update_routing_rule",
     description=(
         "Update a single routing rule. Writes the change to routing.json (atomic) and "
-        "records the transition in routing_history."
+        "records the transition in routing_history. Partial success is possible: if the "
+        "history insert fails after the config write, the response still carries "
+        "updated=true plus a 'history_error' field — do not retry, the rule is already "
+        "applied. A 'warning' field flags a model that is not currently pulled."
     ),
     input_schema={
         "type": "object",
@@ -398,18 +434,6 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
 
     try:
         _atomic_write_routing_config(next_config)
-        repo = get_repo()
-        repo.insert_routing_history(
-            task=task, old_model=previous_model, new_model=model, reason=reason
-        )
-    except sqlite3.DatabaseError as exc:
-        return _error_result(
-            tool="update_routing_rule",
-            start=start,
-            code=ErrorCode.DB_ERROR,
-            message=str(exc),
-            model=None,
-        )
     except (paths.PathError, OSError) as exc:
         return _error_result(
             tool="update_routing_rule",
@@ -419,16 +443,49 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
             model=None,
         )
 
+    # The on-disk file is replaced from here on: the cache must reload from
+    # disk, and a history-insert failure below must NOT masquerade as "nothing
+    # changed" — the routing change already took effect, so report success
+    # with an explicit history_error instead of a retryable DB_ERROR (a retry
+    # would recompute previous_model from the new config and record a bogus
+    # no-op transition).
     _invalidate_cache()
+
+    history_error: str | None = None
+    try:
+        repo = get_repo()
+        repo.insert_routing_history(
+            task=task, old_model=previous_model, new_model=model, reason=reason
+        )
+    except (sqlite3.DatabaseError, paths.PathError, OSError) as exc:
+        _log.error("routing_history insert failed after config write: %s", exc)
+        history_error = f"routing.json updated, but recording routing_history failed: {exc}"
+
+    result: dict[str, Any] = {
+        "updated": True,
+        "previous_model": previous_model,
+        "new_model": model,
+    }
+    if history_error is not None:
+        result["history_error"] = history_error
+    # Non-blocking: Claude may legitimately configure a model ahead of pulling
+    # it, but should know the rule won't resolve until the pull happens.
+    installed = await client.list_model_names()
+    if installed is not None and not client.model_available(model, installed):
+        result["warning"] = f"model {model!r} is not currently pulled (ollama pull {model})"
+
+    # The structured tool-call log is the observability contract — a lost
+    # history row must be discoverable there (status "partial"), and the
+    # logged duration must include the availability probe above.
     log_tool_call(
         tool="update_routing_rule",
         duration_ms=_duration_ms(start),
         model=model,
-        status="ok",
-        error_code=None,
+        status="ok" if history_error is None else "partial",
+        error_code=None if history_error is None else ErrorCode.DB_ERROR.value,
         eval_id=None,
     )
-    return {"updated": True, "previous_model": previous_model, "new_model": model}
+    return result
 
 
 @register_tool(
@@ -774,17 +831,6 @@ def _is_better_candidate(left: dict[str, Any], right: dict[str, Any]) -> bool:
     return str(left["model"]) < str(right["model"])
 
 
-def _resolve_timeout_ms() -> int:
-    raw = os.environ.get("OLLAMA_TIMEOUT_MS", str(_DEFAULT_TIMEOUT_MS))
-    try:
-        timeout_ms = int(raw)
-    except ValueError:
-        return _DEFAULT_TIMEOUT_MS
-    if timeout_ms < 1:
-        return _DEFAULT_TIMEOUT_MS
-    return timeout_ms
-
-
 def _extract_error(payload: dict[str, Any]) -> dict[str, str] | None:
     raw = payload.get("error")
     if not isinstance(raw, dict):
@@ -831,10 +877,6 @@ def _error_result(
     if include_duration:
         payload["duration_ms"] = duration_ms
     return payload
-
-
-def _duration_ms(start: float) -> int:
-    return max(1, int(round((time.monotonic() - start) * 1000)))
 
 
 def _invalidate_cache() -> None:

@@ -44,13 +44,13 @@ Entry flow: `server.py` (MCP `stdio` transport) → tool dispatcher → `tools/*
 Each MCP tool lives under `tools/` as a thin adapter that validates input, calls into business logic / `storage/`, and returns the unified response shape. Concrete groupings:
 
 - `tools/discovery.py` — `list_models`, `health`
-- `tools/runner.py` — `run`, `route`
+- `tools/runner.py` — `run`
 - `tools/compare.py` — `compare` (fan-out to multiple models)
 - `tools/judge.py` — `score_comparison` (Claude-as-judge write-back), `judge_with_model` (LLM-as-judge variant)
 - `tools/knowledge.py` — `log_eval`, `delete_eval`, `export_evals`, `get_model_insights`, `classify_prompt`
-- `tools/routing.py` — `get_routing_config`, `update_routing_rule`, `suggest_routing_updates`, `reset_routing`
+- `tools/routing.py` — `route`, `get_routing_config`, `update_routing_rule`, `suggest_routing_updates`, `reset_routing`
 
-Adding a new MCP tool = new function in the right module + register it in `server.py`. **Do not put SQL or HTTP calls directly in `tools/`** — those belong in `storage/` and a dedicated Ollama client.
+Adding a new MCP tool = new `@register_tool` function in the right module under `tools/` — the package auto-discovers submodules at import time (`tools/__init__._autodiscover()`), so `server.py` never needs editing. **Do not put SQL or HTTP calls directly in `tools/`** — those belong in `storage/` and a dedicated Ollama client.
 
 ### Storage layer
 
@@ -58,7 +58,7 @@ Adding a new MCP tool = new function in the right module + register it in `serve
 
 ### Ollama client
 
-A single async `httpx.AsyncClient` instance against `OLLAMA_HOST` (default `http://localhost:11434`). All requests honour the per-call `timeout_ms`. Network errors are translated into the standard error envelope (`OLLAMA_UNREACHABLE`, `MODEL_NOT_FOUND`, `MODEL_TIMEOUT`).
+`client.py` owns all httpx traffic against `OLLAMA_HOST` (default `http://localhost:11434`); today it opens a short-lived `httpx.AsyncClient` per request (a shared pooled client is a known follow-up). All requests honour the per-call `timeout_ms`. Network errors are translated into the standard error envelope (`OLLAMA_UNREACHABLE`, `MODEL_NOT_FOUND`, `MODEL_TIMEOUT`).
 
 ### Configuration
 
@@ -66,8 +66,8 @@ A single async `httpx.AsyncClient` instance against `OLLAMA_HOST` (default `http
 | --- | --- | --- |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama API base URL |
 | `DATA_DIR` | `~/.ollama-mcp` | Root for DB, exports, config — paths must resolve under this |
-| `DB_PATH` | `${DATA_DIR}/evals.db` | SQLite path |
-| `ROUTING_CONFIG` | `${DATA_DIR}/routing.json` | Routing rules file (validated against `config/routing.schema.json` on load) |
+| `DB_PATH` | `evals.db` | SQLite filename/relative path, resolved under `DATA_DIR` |
+| `ROUTING_CONFIG` | `routing.json` | Routing rules filename/relative path, resolved under `DATA_DIR` (validated against `config/routing.schema.json` on load) |
 | `OLLAMA_TIMEOUT_MS` | `120000` | Default per-call timeout |
 | `MAX_COMPARE_CONCURRENCY` | `1` | Fan-out concurrency in `compare` (default sequential for single-GPU boxes) |
 | `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
@@ -87,7 +87,7 @@ A single async `httpx.AsyncClient` instance against `OLLAMA_HOST` (default `http
 - **Commit messages** use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`). Release notes group by prefix.
 - **Python style.** `ruff` enforces lint + format. `mypy` runs in strict mode on `tools/`, `storage/`, and `server.py`. Public functions get type hints; internal helpers can omit them when obvious.
 - **Comments WHY, not WHAT.** Comment non-obvious constraints (MCP protocol quirks, untrusted-output reasoning, SQLite isolation behaviour). Don't narrate code.
-- **Errors are values.** Catch `httpx.HTTPError`, `sqlite3.DatabaseError`, `TimeoutError` at the tool boundary and translate to the error envelope. Never let exceptions escape into the MCP response stream.
+- **Errors are values.** `client.py` translates every transport failure (httpx errors, malformed JSON) into an error envelope — tools consume envelopes via `errors.extract_error` and must NOT wrap client calls in `except httpx.*` blocks (they are dead code; the client never raises). Storage failures (`sqlite3.DatabaseError`, `PathError`, `OSError`) are still caught at the tool boundary. Never let exceptions escape into the MCP response stream.
 - **Tests.** `pytest` + `pytest-asyncio`. Mock Ollama with `respx` against `httpx` — never hit a real Ollama in CI. SQLite tests use a temp `DATA_DIR` per test (see `tests/conftest.py`).
 - **No streaming in v1.** Tool responses are unary. Do not add streaming primitives without a SPEC update.
 

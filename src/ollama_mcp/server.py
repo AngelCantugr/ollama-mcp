@@ -13,7 +13,9 @@ from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
 from ollama_mcp import logging as mcp_logging
-from ollama_mcp.storage import get_connection, migrate
+from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.storage import get_repo
+from ollama_mcp.storage.db import close_cached_connection
 
 # Importing the tools package triggers auto-discovery of every submodule
 # (see ollama_mcp/tools/__init__.py). Each module's @register_tool decorator
@@ -39,29 +41,51 @@ async def list_tools() -> list[types.Tool]:
 async def call_tool(name: str, arguments: dict[str, object]) -> list[types.TextContent]:
     registry = get_registry()
     if name not in registry:
-        # Unknown tool — return error text; MCP layer will wrap it
-        return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
+        # Unknown tool — same structured envelope every other error path uses.
+        payload = make_error(ErrorCode.INVALID_INPUT, f"Unknown tool: {name}")
+        return [types.TextContent(type="text", text=json.dumps(payload))]
     _, _, handler = registry[name]
-    result = await handler(arguments)
-    return [types.TextContent(type="text", text=json.dumps(result))]
+    try:
+        result = await handler(arguments)
+        text = json.dumps(result)
+    except Exception as exc:
+        # Tool handlers translate expected failures themselves; anything that
+        # reaches here is a bug, but it must still surface as an envelope
+        # rather than crashing the MCP response stream. Internal bugs are
+        # deterministic — override DB_ERROR's default retryable=true so the
+        # client doesn't retry a permanently failing call.
+        _log.error("unhandled exception in tool %s", name, exc_info=True)
+        payload = make_error(
+            ErrorCode.DB_ERROR, f"internal error in tool {name!r}: {exc}", retryable=False
+        )
+        text = json.dumps(payload)
+    return [types.TextContent(type="text", text=text)]
 
 
 async def _main() -> None:
     _log.info("ollama-mcp server starting")
     # Run migrations at startup so every tool sees a ready schema and we fail
     # fast before opening the MCP stdio transport if storage is unhealthy.
-    conn = get_connection()
+    # get_repo() migrates AND primes the shared connection cache — using it
+    # here keeps startup and tool calls on the same connection lifecycle.
     try:
-        migrate(conn)
+        get_repo()
     except Exception:
         _log.error("database migration failed during startup", exc_info=True)
         raise
-    finally:
-        conn.close()
 
-    async with stdio_server() as (read_stream, write_stream):
-        init_opts: InitializationOptions = app.create_initialization_options()
-        await app.run(read_stream, write_stream, init_opts)
+    try:
+        async with stdio_server() as (read_stream, write_stream):
+            init_opts: InitializationOptions = app.create_initialization_options()
+            await app.run(read_stream, write_stream, init_opts)
+    finally:
+        # The connection is WAL-mode; an explicit close runs the checkpoint so
+        # evals.db-wal/-shm don't outlive a normal shutdown. A close failure
+        # must not replace whatever exception ended app.run.
+        try:
+            close_cached_connection()
+        except Exception:
+            _log.error("failed to close cached DB connection at shutdown", exc_info=True)
 
 
 def main() -> None:

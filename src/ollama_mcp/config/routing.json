@@ -1,12 +1,16 @@
 {
   "rules": {
-    "code": "codellama",
-    "summary": "mistral",
-    "explanation": "mistral",
-    "general": "llama3"
+    "code": "qwen3-coder:30b",
+    "reasoning": "deepseek-r1:32b",
+    "explanation": "gemma4:26b",
+    "summary": "gemma4:26b",
+    "translation": "gemma4:26b",
+    "extraction": "qwen3:8b",
+    "general": "qwen3-coder:30b",
+    "other": "qwen3-coder:30b"
   },
   "tier_overrides": {
-    "fast": "phi4"
+    "fast": "qwen3:8b"
   },
-  "default": "llama3"
+  "default": "qwen3-coder:30b"
 }
