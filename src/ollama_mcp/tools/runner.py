@@ -1,19 +1,15 @@
 """Work mode tool handlers."""
 
 import time
-from collections.abc import Mapping
 from typing import Any
-
-import httpx
 
 from ollama_mcp import client
 from ollama_mcp.envelope import wrap_untrusted
-from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.errors import ErrorCode, extract_error, make_error
 from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.tools import register_tool
 
-_DEFAULT_TIMEOUT_MS = 120_000
 _log = get_logger("ollama_mcp.tools.runner")
 
 
@@ -65,56 +61,19 @@ async def run(arguments: dict[str, Any]) -> dict[str, Any]:
             start, "Field 'timeout_ms' must be an integer >= 1 when provided.", model=model
         )
 
-    try:
-        result = await client.generate(model=model, prompt=prompt, timeout_ms=timeout_ms)
-    except httpx.TimeoutException:
-        return _error_result(
-            start, ErrorCode.MODEL_TIMEOUT, f"Ollama timed out for model {model!r}", model=model
-        )
-    except httpx.ConnectError:
-        return _error_result(
-            start, ErrorCode.OLLAMA_UNREACHABLE, "Cannot reach Ollama", model=model
-        )
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code == 404:
-            return _error_result(
-                start, ErrorCode.MODEL_NOT_FOUND, f"Model {model!r} not found", model=model
-            )
-        return _error_result(
-            start,
-            ErrorCode.OLLAMA_UNREACHABLE,
-            f"Ollama HTTP error: {exc.response.status_code}",
-            model=model,
-        )
-    except httpx.HTTPError as exc:
-        return _error_result(start, ErrorCode.OLLAMA_UNREACHABLE, str(exc), model=model)
-    except Exception as exc:  # pragma: no cover - defensive guard
-        # Keep unexpected exceptions inside the envelope; this code set has no generic
-        # internal-error value, so unknown failures are surfaced as unreachable.
-        return _error_result(
-            start,
-            ErrorCode.OLLAMA_UNREACHABLE,
-            f"Unexpected internal error while calling Ollama client: {exc}",
-            model=model,
-        )
+    # client.generate translates transport failures into envelopes; the
+    # error branch below is the only failure path.
+    result = await client.generate(model=model, prompt=prompt, timeout_ms=timeout_ms)
 
     duration_ms = _duration_ms(start)
-    if "error" in result:
-        error_data = result.get("error")
-        error_detail: Mapping[str, Any]
-        if isinstance(error_data, dict):
-            error_detail = error_data
-        else:
-            error_detail = make_error(
-                ErrorCode.OLLAMA_UNREACHABLE, "Unexpected error format from Ollama client"
-            )["error"]
-        error_code = error_detail.get("code")
+    error_detail = extract_error(result)
+    if error_detail is not None:
         log_tool_call(
             tool="run",
             duration_ms=duration_ms,
             model=model,
             status="error",
-            error_code=error_code if isinstance(error_code, str) else None,
+            error_code=error_detail["code"],
             eval_id=None,
         )
         return {"error": dict(error_detail), "duration_ms": duration_ms}

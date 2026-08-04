@@ -87,7 +87,7 @@ Adding a new MCP tool = new `@register_tool` function in the right module under 
 - **Commit messages** use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`). Release notes group by prefix.
 - **Python style.** `ruff` enforces lint + format. `mypy` runs in strict mode on `tools/`, `storage/`, and `server.py`. Public functions get type hints; internal helpers can omit them when obvious.
 - **Comments WHY, not WHAT.** Comment non-obvious constraints (MCP protocol quirks, untrusted-output reasoning, SQLite isolation behaviour). Don't narrate code.
-- **Errors are values.** Catch `httpx.HTTPError`, `sqlite3.DatabaseError`, `TimeoutError` at the tool boundary and translate to the error envelope. Never let exceptions escape into the MCP response stream.
+- **Errors are values.** `client.py` translates every transport failure (httpx errors, malformed JSON) into an error envelope — tools consume envelopes via `errors.extract_error` and must NOT wrap client calls in `except httpx.*` blocks (they are dead code; the client never raises). Storage failures (`sqlite3.DatabaseError`, `PathError`, `OSError`) are still caught at the tool boundary. Never let exceptions escape into the MCP response stream.
 - **Tests.** `pytest` + `pytest-asyncio`. Mock Ollama with `respx` against `httpx` — never hit a real Ollama in CI. SQLite tests use a temp `DATA_DIR` per test (see `tests/conftest.py`).
 - **No streaming in v1.** Tool responses are unary. Do not add streaming primitives without a SPEC update.
 

@@ -10,7 +10,7 @@ from typing import Any
 
 from ollama_mcp import client
 from ollama_mcp.envelope import wrap_untrusted
-from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.errors import ErrorCode, extract_error, make_error, status_from_code
 from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.paths import PathError
@@ -18,7 +18,6 @@ from ollama_mcp.storage import get_repo
 from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER
 from ollama_mcp.tools import register_tool
 
-_DEFAULT_TIMEOUT_MS = 120_000
 _DEFAULT_MAX_COMPARE_CONCURRENCY = 1
 _TASK_TYPES = frozenset(TASK_TYPE_ORDER)
 _log = get_logger("ollama_mcp.tools.compare")
@@ -180,27 +179,14 @@ async def _run_one(
         result = await client.generate(model=model, prompt=prompt, timeout_ms=timeout_ms)
         duration_ms = _duration_ms(start)
 
-        if "error" in result:
-            error = result.get("error")
-            if not isinstance(error, dict):
-                error = make_error(
-                    ErrorCode.OLLAMA_UNREACHABLE, "Unexpected error format from Ollama client"
-                )["error"]
-
-            code = error.get("code")
-            message = error.get("message")
-            code_str = code if isinstance(code, str) else ErrorCode.OLLAMA_UNREACHABLE.value
-            message_str = (
-                message
-                if isinstance(message, str)
-                else "Unexpected error format from Ollama client"
-            )
+        detail = extract_error(result)
+        if detail is not None:
             return {
                 "model": model,
                 "response": "",
                 "duration_ms": duration_ms,
-                "status": _status_from_code(code_str),
-                "error": message_str,
+                "status": status_from_code(detail["code"]),
+                "error": detail["message"],
             }
 
         raw_response = result.get("response")
@@ -301,12 +287,6 @@ def _validate_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
         )
 
     return None
-
-
-def _status_from_code(error_code: str) -> str:
-    if error_code == ErrorCode.MODEL_TIMEOUT.value:
-        return "timeout"
-    return "error"
 
 
 def _error_payload(code: ErrorCode, message: str) -> dict[str, Any]:

@@ -266,6 +266,31 @@ def test_get_repo_reuses_cached_connection() -> None:
     assert first._conn is second._conn
 
 
+def test_insert_complete_rejects_winner_not_in_models(repo: EvalsRepo) -> None:
+    """A winner outside the row's models would corrupt win-rate aggregation."""
+    with pytest.raises(ValueError, match="winner"):
+        repo.insert_complete(
+            prompt="p",
+            models=["llama3", "mistral"],
+            winner="llama3:latest",
+            scores={"llama3": 8},
+            criteria=["quality"],
+        )
+
+
+def test_update_scores_rejects_winner_not_in_models(repo: EvalsRepo) -> None:
+    eval_id = repo.insert_partial(prompt="p", models=["llama3", "mistral"])
+
+    with pytest.raises(ValueError, match="winner"):
+        repo.update_scores(
+            eval_id=eval_id,
+            winner="phi4",
+            scores={"llama3": {"score": 8, "reasoning": "ok"}},
+            criteria=["quality"],
+            judge_model=None,
+        )
+
+
 def test_get_repo_evicts_poisoned_cached_connection() -> None:
     """A cached connection that fails the liveness probe (e.g. closed or
     corrupted in place) must be evicted and reopened, not served forever."""

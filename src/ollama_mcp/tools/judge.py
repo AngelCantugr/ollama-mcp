@@ -15,7 +15,7 @@ from typing import Any
 
 from ollama_mcp import client
 from ollama_mcp.envelope import wrap_untrusted
-from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.errors import ErrorCode, extract_error, make_error, status_from_code
 from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.storage import get_repo
@@ -130,6 +130,9 @@ async def score_comparison(arguments: dict[str, Any]) -> dict[str, Any]:
         )
     except KeyError:
         return _invalid_input(start, "score_comparison", f"unknown eval_id {eval_id!r}")
+    except ValueError as exc:
+        # winner-not-in-models invariant from the repo chokepoint
+        return _invalid_input(start, "score_comparison", str(exc))
     except Exception as exc:
         duration_ms = _duration_ms(start)
         log_tool_call(
@@ -265,16 +268,15 @@ async def judge_with_model(arguments: dict[str, Any]) -> dict[str, Any]:
         model_start = time.monotonic()
         result = await client.generate(model=model, prompt=prompt, timeout_ms=timeout_ms)
 
-        if "error" in result:
-            err = result.get("error")
-            code = err.get("code") if isinstance(err, dict) else None
-            message = err.get("message") if isinstance(err, dict) else str(err)
+        detail = extract_error(result)
+        if detail is not None:
             compare_results.append(
                 {
                     "model": model,
                     "response": None,
-                    "status": "timeout" if code == ErrorCode.MODEL_TIMEOUT.value else "error",
-                    "error": message,
+                    "status": status_from_code(detail["code"]),
+                    "code": detail["code"],
+                    "error": detail["message"],
                     "duration_ms": _duration_ms(model_start),
                 }
             )
@@ -300,24 +302,41 @@ async def judge_with_model(arguments: dict[str, Any]) -> dict[str, Any]:
     # who dropped out.
     successful = [r for r in compare_results if r["status"] == "ok"]
     if len(successful) < 2:
+        # Summarize the failure honestly: a retryable cause (timeout,
+        # unreachable) wins the summary code because a retry could then
+        # succeed; only pure MODEL_NOT_FOUND drop-outs report as such —
+        # a non-retryable misconfiguration, not a transient failure.
+        failed_codes = {r["code"] for r in compare_results if "code" in r}
+        if ErrorCode.MODEL_TIMEOUT.value in failed_codes:
+            summary_code = ErrorCode.MODEL_TIMEOUT
+        elif ErrorCode.OLLAMA_UNREACHABLE.value in failed_codes:
+            summary_code = ErrorCode.OLLAMA_UNREACHABLE
+        else:
+            summary_code = ErrorCode.MODEL_NOT_FOUND
+
         duration_ms = _duration_ms(start)
         log_tool_call(
             tool="judge_with_model",
             duration_ms=duration_ms,
             model=judge_model,
             status="error",
-            error_code=ErrorCode.MODEL_TIMEOUT.value,
+            error_code=summary_code.value,
             eval_id=None,
         )
+        per_model: list[dict[str, Any]] = []
+        for r in compare_results:
+            entry: dict[str, Any] = {"model": r["model"], "status": r["status"]}
+            if "code" in r:
+                entry["code"] = r["code"]
+            if r.get("error") is not None:
+                entry["error"] = r["error"]
+            per_model.append(entry)
         return {
             "error": make_error(
-                ErrorCode.MODEL_TIMEOUT,
+                summary_code,
                 "Fewer than 2 comparison models succeeded; cannot judge.",
             )["error"],
-            "results": [
-                {"model": r["model"], "status": r["status"], "error": r.get("error")}
-                for r in compare_results
-            ],
+            "results": per_model,
             "duration_ms": duration_ms,
         }
 
@@ -388,26 +407,19 @@ async def judge_with_model(arguments: dict[str, Any]) -> dict[str, Any]:
         model=judge_model, prompt=judge_prompt, timeout_ms=timeout_ms
     )
 
-    if "error" in judge_result:
+    judge_detail = extract_error(judge_result)
+    if judge_detail is not None:
         duration_ms = _duration_ms(start)
-        err = judge_result.get("error", {})
-        code = (
-            err.get("code", ErrorCode.OLLAMA_UNREACHABLE.value)
-            if isinstance(err, dict)
-            else ErrorCode.OLLAMA_UNREACHABLE.value
-        )
         log_tool_call(
             tool="judge_with_model",
             duration_ms=duration_ms,
             model=judge_model,
             status="error",
-            error_code=code if isinstance(code, str) else ErrorCode.OLLAMA_UNREACHABLE.value,
+            error_code=judge_detail["code"],
             eval_id=eval_id,
         )
         return {
-            "error": dict(err)
-            if isinstance(err, dict)
-            else make_error(ErrorCode.OLLAMA_UNREACHABLE, str(err))["error"],
+            "error": dict(judge_detail),
             "duration_ms": duration_ms,
             "eval_id": eval_id,
         }

@@ -729,6 +729,59 @@ async def test_judge_with_model_one_model_fails_cannot_judge(ollama_mock: MockRo
     assert statuses == {"llama3": "timeout", "mistral": "ok"}
 
 
+async def test_score_comparison_rejects_winner_not_in_models() -> None:
+    """The repo-level winner-in-models invariant surfaces as INVALID_INPUT."""
+    repo = get_repo()
+    eval_id = repo.insert_partial(prompt="p", models=["llama3", "mistral"])
+
+    result = await score_comparison(
+        {
+            "eval_id": eval_id,
+            "criteria": ["quality"],
+            "scores": {"llama3": {"score": 8, "reasoning": "ok"}},
+            "winner": "llama3:latest",
+        }
+    )
+
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert "winner" in result["error"]["message"]
+
+
+async def test_judge_with_model_coverage_failure_reports_not_found_code(
+    ollama_mock: MockRouter,
+) -> None:
+    """A drop-out caused only by a missing model must not be labeled a
+    retryable timeout."""
+    call_count = 0
+
+    def _generate(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        body = json.loads(request.content)
+        call_count += 1
+        model = body.get("model", "unknown")
+        if call_count == 1:
+            return httpx.Response(404, json={"error": "model not found"})
+        return httpx.Response(200, json={"model": model, "response": "answer", "done": True})
+
+    ollama_mock.post("/api/generate").mock(side_effect=_generate)
+
+    result = await judge_with_model(
+        {
+            "prompt": "Hello",
+            "models": ["missing-model", "mistral"],
+            "judge_model": "llama3",
+            "criteria": ["quality"],
+        }
+    )
+
+    assert result["error"]["code"] == "MODEL_NOT_FOUND"
+    assert result["error"]["retryable"] is False
+    failed = next(e for e in result["results"] if e["model"] == "missing-model")
+    assert failed["code"] == "MODEL_NOT_FOUND"
+    ok_entry = next(e for e in result["results"] if e["model"] == "mistral")
+    assert "error" not in ok_entry
+
+
 async def test_judge_with_model_prompt_demands_full_coverage(ollama_mock: MockRouter) -> None:
     """The parser rejects partial score sets, so the prompt must tell the
     judge to score every candidate by name."""

@@ -153,9 +153,11 @@ def get_repo() -> EvalsRepo:
         and _CACHED_CONN.path == db_path
         and _CACHED_CONN.identity == identity
     ):
-        # Liveness probe: a poisoned handle (in-place corruption keeps the
-        # same inode; a stray close leaves a dead object) must be evicted
-        # and reopened, not served forever as retryable DB_ERRORs.
+        # Liveness probe: a dead handle (stray close, interpreter-level
+        # invalidation) must be evicted and reopened, not served forever as
+        # retryable DB_ERRORs. Note SELECT 1 touches no b-tree pages, so
+        # in-place FILE corruption is NOT detected here — that still
+        # surfaces as per-query DB_ERRORs until restart.
         try:
             _CACHED_CONN.conn.execute("SELECT 1")
             return EvalsRepo(_CACHED_CONN.conn)

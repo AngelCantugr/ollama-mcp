@@ -6,10 +6,11 @@ import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ollama_mcp import client, paths
 from ollama_mcp.errors import ErrorCode, make_error
+from ollama_mcp.logging import duration_ms as _duration_ms
 from ollama_mcp.logging import log_tool_call
 from ollama_mcp.tools import register_tool
 from ollama_mcp.tools.routing import _load_routing_config, missing_models
@@ -67,9 +68,9 @@ def _extract_family(item: dict[str, Any]) -> str:
     input_schema=_EMPTY_OBJECT_SCHEMA,
 )
 async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
-    start = time.perf_counter()
+    start = time.monotonic()
     response: dict[str, Any]
-    status = "ok"
+    status: Literal["ok", "error"] = "ok"
     error_code: str | None = None
 
     validation_error = _validate_empty_object(arguments)
@@ -78,7 +79,7 @@ async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
         status = "error"
         log_tool_call(
             tool="list_models",
-            duration_ms=(time.perf_counter() - start) * 1000,
+            duration_ms=_duration_ms(start),
             model=None,
             status=status,
             error_code=error_code,
@@ -114,7 +115,7 @@ async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
 
     log_tool_call(
         tool="list_models",
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status=status,
         error_code=error_code,
@@ -129,8 +130,8 @@ async def list_models(arguments: dict[str, Any]) -> dict[str, Any]:
     input_schema=_EMPTY_OBJECT_SCHEMA,
 )
 async def health(arguments: dict[str, Any]) -> dict[str, Any]:
-    start = time.perf_counter()
-    status = "ok"
+    start = time.monotonic()
+    status: Literal["ok", "error"] = "ok"
     error_code: str | None = None
 
     validation_error = _validate_empty_object(arguments)
@@ -139,7 +140,7 @@ async def health(arguments: dict[str, Any]) -> dict[str, Any]:
         status = "error"
         log_tool_call(
             tool="health",
-            duration_ms=(time.perf_counter() - start) * 1000,
+            duration_ms=_duration_ms(start),
             model=None,
             status=status,
             error_code=error_code,
@@ -193,7 +194,7 @@ async def health(arguments: dict[str, Any]) -> dict[str, Any]:
 
     log_tool_call(
         tool="health",
-        duration_ms=(time.perf_counter() - start) * 1000,
+        duration_ms=_duration_ms(start),
         model=None,
         status=status,
         error_code=error_code,

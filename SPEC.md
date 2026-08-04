@@ -111,6 +111,8 @@ All tools share a uniform error contract. On error a tool returns:
 { "error": { "code": "OLLAMA_UNREACHABLE", "message": "...", "retryable": true } }
 ```
 
+Error responses may carry contextual siblings beside `error` — `duration_ms`, `eval_id` (when a partial eval row was already created), and `judge_with_model`'s per-candidate `results`. The presence of `error` is the failure discriminator; siblings never change that.
+
 | Code | Meaning | Retryable |
 |---|---|---|
 | `OLLAMA_UNREACHABLE` | Ollama REST API is down or unreachable | yes |
@@ -249,7 +251,7 @@ Claude reasons over a `compare` result and writes scores back. This is the expli
 
 Fully autonomous variant. Runs `compare` internally, then asks a designated local model to score the outputs. Useful when Claude isn't in the loop.
 
-Judging requires a real comparison: at least 2 candidate models must succeed, or the call fails (an unopposed "winner" would pollute win-rate insights). The judge must score **every** successful candidate — partial score sets, or scores referencing models outside the comparison, are rejected (`INVALID_INPUT`). Score `reasoning` strings are returned inside the untrusted envelope.
+Judging requires a real comparison: at least 2 candidate models must succeed, or the call fails (an unopposed "winner" would pollute win-rate insights). That failure response carries a `results` array beside the `error` envelope — `{model, status, code?, error?}` per candidate — so the caller can see who dropped out; the summary `error.code` prefers a retryable cause (`MODEL_TIMEOUT`/`OLLAMA_UNREACHABLE`) and reports `MODEL_NOT_FOUND` only when every drop-out was a missing model. The judge must score **every** successful candidate — partial score sets, or scores referencing models outside the comparison, are rejected (`INVALID_INPUT`). Score `reasoning` strings are returned inside the untrusted envelope.
 
 ```python
 # Input:

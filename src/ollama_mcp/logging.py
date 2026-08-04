@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from io import TextIOWrapper
-from typing import Any
+from typing import Any, Literal
 
 
 class _JSONFormatter(logging.Formatter):
@@ -80,7 +80,7 @@ def log_tool_call(
     tool: str,
     duration_ms: float,
     model: str | None,
-    status: str,
+    status: Literal["ok", "error", "partial"],
     error_code: str | None,
     eval_id: str | None,
 ) -> None:
