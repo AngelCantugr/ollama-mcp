@@ -57,10 +57,18 @@ def get_connection() -> sqlite3.Connection:
     """Open a hardened SQLite connection for eval storage."""
     db_filename = os.environ.get("DB_PATH", "evals.db")
     db_path = create_data_file(db_filename)
+    return _open_connection(str(db_path))
 
+
+def _open_connection(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # WAL lets a reader proceed while a writer holds the lock; busy_timeout
+    # turns transient lock contention into a bounded wait instead of an
+    # immediate "database is locked" error.
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
@@ -94,8 +102,38 @@ def migrate(conn: sqlite3.Connection) -> None:
         current_version = migration.version
 
 
+# One live connection per resolved DB path, reused across tool calls. Tool
+# handlers all run on the event-loop thread, so sequential sharing is safe;
+# opening (and never closing) a connection per call leaked descriptors and
+# re-ran migration discovery on every invocation.
+_CACHED_CONN: tuple[str, sqlite3.Connection] | None = None
+
+
 def get_repo() -> EvalsRepo:
-    """Open the database, run migrations, and return an EvalsRepo."""
-    conn = get_connection()
+    """Return an EvalsRepo backed by the cached, migrated connection.
+
+    The cache is keyed by the resolved DB path so a DATA_DIR/DB_PATH change
+    (tests point each case at a fresh temp dir) transparently closes the old
+    connection and opens a new one. Migrations run once per opened connection,
+    not once per tool call.
+    """
+    global _CACHED_CONN
+    db_filename = os.environ.get("DB_PATH", "evals.db")
+    db_path = str(create_data_file(db_filename))
+
+    if _CACHED_CONN is not None and _CACHED_CONN[0] == db_path:
+        return EvalsRepo(_CACHED_CONN[1])
+
+    close_cached_connection()
+    conn = _open_connection(db_path)
     migrate(conn)
+    _CACHED_CONN = (db_path, conn)
     return EvalsRepo(conn)
+
+
+def close_cached_connection() -> None:
+    """Close and drop the cached connection (tests, shutdown)."""
+    global _CACHED_CONN
+    if _CACHED_CONN is not None:
+        _CACHED_CONN[1].close()
+        _CACHED_CONN = None

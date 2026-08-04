@@ -236,6 +236,34 @@ def test_get_insights_applies_min_evals_and_threshold(repo: EvalsRepo) -> None:
     assert model_a["best_at"] == []
 
 
+def test_get_insights_min_evals_gates_on_totals_not_wins(repo: EvalsRepo) -> None:
+    """Regression: the gate must count evals in the task, not wins — a model
+    with 2 wins across 5 evals has enough evidence at min_evals=3."""
+    for i in range(5):
+        repo.insert_complete(
+            prompt=f"p{i}",
+            models=["model-a", "model-b"],
+            winner="model-a" if i < 2 else "model-b",
+            scores={"model-a": 8, "model-b": 7},
+            criteria=["quality"],
+            task_type="code",
+        )
+
+    insights = repo.get_insights(min_evals=3, win_rate_threshold=0.4)
+    model_a = next(insight for insight in insights if insight["model"] == "model-a")
+
+    # 2 wins / 5 evals = 0.4 ≥ threshold; the old wins-based gate (2 < 3)
+    # would have excluded the task entirely.
+    assert model_a["best_at"] == ["code"]
+
+
+def test_get_repo_reuses_cached_connection() -> None:
+    first = get_repo()
+    second = get_repo()
+
+    assert first._conn is second._conn
+
+
 def test_get_insights_includes_model_with_no_wins(repo: EvalsRepo) -> None:
     repo.insert_complete(
         prompt="p1",

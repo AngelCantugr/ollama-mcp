@@ -136,7 +136,7 @@ async def log_eval(arguments: dict[str, Any]) -> dict[str, Any]:
         )
     except ValueError as exc:
         return _error_result("log_eval", start, ErrorCode.INVALID_INPUT, str(exc))
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, paths.PathError, OSError) as exc:
         return _error_result("log_eval", start, ErrorCode.DB_ERROR, str(exc))
 
     log_tool_call(
@@ -174,7 +174,7 @@ async def delete_eval(arguments: dict[str, Any]) -> dict[str, Any]:
     try:
         repo = get_repo()
         deleted = repo.delete(eval_id)
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, paths.PathError, OSError) as exc:
         return _error_result("delete_eval", start, ErrorCode.DB_ERROR, str(exc))
 
     log_tool_call(
@@ -233,7 +233,7 @@ async def export_evals(arguments: dict[str, Any]) -> dict[str, Any]:
 
     try:
         repo = get_repo()
-        rows = repo.list_since(since)
+        rows = repo.list_since(_normalize_since(since) if since is not None else None)
 
         timestamp = _export_timestamp()
         relative_path = f"exports/evals_{timestamp}.{export_format}"
@@ -321,7 +321,7 @@ async def get_model_insights(arguments: dict[str, Any]) -> dict[str, Any]:
             min_evals=min_evals_arg,
             win_rate_threshold=float(threshold_arg),
         )
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, paths.PathError, OSError) as exc:
         return _error_result("get_model_insights", start, ErrorCode.DB_ERROR, str(exc))
 
     log_tool_call(
@@ -442,6 +442,20 @@ def _looks_like_iso8601(raw: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _normalize_since(raw: str) -> str:
+    """Convert an ISO8601 value to SQLite's CURRENT_TIMESTAMP text format.
+
+    Rows store created_at as UTC "YYYY-MM-DD HH:MM:SS". The filter compares
+    lexically, and 'T' sorts above ' ', so a 'T'-separated ISO input would
+    silently exclude same-day rows unless reformatted first. Naive inputs are
+    assumed to already be UTC.
+    """
+    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(UTC)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _write_jsonl(path: Path, rows: list[EvalRow]) -> None:

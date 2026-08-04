@@ -262,7 +262,9 @@ class EvalsRepo:
             for task_type in TASK_TYPE_ORDER:
                 wins_for_task = wins_by_model_task.get((model, task_type), 0)
                 total_for_task = total_by_model_task.get((model, task_type), 0)
-                if wins_for_task < min_evals or total_for_task == 0:
+                # Gate on evidence volume (evals), not on wins — a model with
+                # 2 wins across 40 evals has plenty of evidence, just a low rate.
+                if total_for_task < min_evals:
                     continue
 
                 task_win_rate = wins_for_task / total_for_task

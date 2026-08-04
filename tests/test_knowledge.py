@@ -157,6 +157,24 @@ async def test_export_evals_since_filter() -> None:
     assert exported_ids == [eval_id]
 
 
+async def test_export_evals_since_accepts_t_separated_iso8601() -> None:
+    """Regression: 'T'-separated ISO input sorts above SQLite's space-separated
+    created_at ('T' > ' '), which used to silently exclude same-day rows."""
+    repo = get_repo()
+    eval_id = repo.insert_partial(prompt="row", models=["mistral"])
+    row = repo.get(eval_id)
+    assert row is not None
+    iso_since = row["created_at"].replace(" ", "T") + "Z"
+
+    result = await knowledge.export_evals({"format": "jsonl", "since": iso_since})
+
+    export_path = Path(result["path"])
+    exported_ids = [
+        json.loads(line)["id"] for line in export_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert exported_ids == [eval_id]
+
+
 async def test_export_evals_empty_db_outputs_files() -> None:
     jsonl_result = await knowledge.export_evals({"format": "jsonl"})
     csv_result = await knowledge.export_evals({"format": "csv"})
