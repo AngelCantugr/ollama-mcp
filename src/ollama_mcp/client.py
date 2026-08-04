@@ -5,6 +5,7 @@ timeout policy, and error translation stay in one place.
 """
 
 import os
+import time
 from typing import Any
 
 import httpx
@@ -14,6 +15,12 @@ from ollama_mcp.errors import ErrorCode, ErrorEnvelope, make_error
 _DEFAULT_HOST = "http://localhost:11434"
 _DEFAULT_TIMEOUT_MS = 120_000
 
+# Availability annotations (missing_models, health checks) are best-effort
+# decoration, not correctness — a short TTL keeps them from hammering Ollama
+# on every routing tool call.
+_MODEL_NAMES_TTL_S = 30.0
+_model_names_cache: tuple[float, list[str]] | None = None
+
 
 def _ollama_host() -> str:
     return os.environ.get("OLLAMA_HOST", _DEFAULT_HOST).rstrip("/")
@@ -22,9 +29,12 @@ def _ollama_host() -> str:
 def _default_timeout_ms() -> int:
     raw = os.environ.get("OLLAMA_TIMEOUT_MS", str(_DEFAULT_TIMEOUT_MS))
     try:
-        return int(raw)
+        ms = int(raw)
     except ValueError:
         return _DEFAULT_TIMEOUT_MS
+    # Match the per-tool resolvers: a non-positive timeout is a misconfig,
+    # not a request for zero patience.
+    return ms if ms > 0 else _DEFAULT_TIMEOUT_MS
 
 
 def get_client() -> httpx.AsyncClient:
@@ -98,6 +108,51 @@ async def list_tags() -> dict[str, Any]:
         )
     except httpx.HTTPError as exc:
         return _to_dict(make_error(ErrorCode.OLLAMA_UNREACHABLE, str(exc)))
+
+
+async def list_model_names() -> list[str] | None:
+    """Return installed model names from /api/tags, or None if unavailable.
+
+    Successful lookups are cached for a short TTL. Failures are NOT cached and
+    return None rather than an error envelope — callers treat availability
+    info as best-effort and must never fail their own call over it.
+    """
+    global _model_names_cache
+    now = time.monotonic()
+    if _model_names_cache is not None and now - _model_names_cache[0] < _MODEL_NAMES_TTL_S:
+        return _model_names_cache[1]
+
+    result = await list_tags()
+    if "error" in result:
+        return None
+
+    models = result.get("models")
+    names: list[str] = []
+    if isinstance(models, list):
+        for entry in models:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                names.append(entry["name"])
+    _model_names_cache = (now, names)
+    return names
+
+
+def reset_model_names_cache() -> None:
+    """Drop the cached /api/tags names (tests)."""
+    global _model_names_cache
+    _model_names_cache = None
+
+
+def model_available(model: str, installed: list[str]) -> bool:
+    """Check a configured model name against installed tag names.
+
+    Ollama reports fully-tagged names ("llama3:latest"); a config entry
+    without a tag ("llama3") should match any tag of that model.
+    """
+    if model in installed:
+        return True
+    if ":" not in model:
+        return any(name.split(":", 1)[0] == model for name in installed)
+    return False
 
 
 def _to_dict(envelope: ErrorEnvelope) -> dict[str, Any]:

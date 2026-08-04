@@ -63,6 +63,27 @@ async def test_health_happy_path(ollama_mock: MockRouter) -> None:
     assert Path(result["data_dir"]).exists()
 
 
+async def test_health_reports_routing_model_drift(ollama_mock: MockRouter) -> None:
+    """Only llama3:latest is installed in the mock, so every model in the
+    bundled routing defaults should be reported missing."""
+    result = await discovery.health({})
+
+    assert result["routing_models_available"] is False
+    assert "qwen3-coder:30b" in result["routing_models_missing"]
+
+
+async def test_health_omits_routing_drift_when_ollama_unreachable(
+    ollama_mock: MockRouter,
+) -> None:
+    ollama_mock.routes.clear()
+    ollama_mock.get("/api/tags").mock(side_effect=httpx.ConnectError("cannot connect"))
+
+    result = await discovery.health({})
+
+    assert "routing_models_available" not in result
+    assert "routing_models_missing" not in result
+
+
 async def test_health_ollama_unreachable(ollama_mock: MockRouter) -> None:
     ollama_mock.routes.clear()
     ollama_mock.get("/api/tags").mock(side_effect=httpx.ConnectError("cannot connect"))

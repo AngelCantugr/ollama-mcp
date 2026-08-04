@@ -30,6 +30,34 @@ _CACHED_CONFIG: dict[str, Any] | None = None
 _CACHED_SCHEMA: dict[str, Any] | None = None
 
 
+def _configured_models(config: dict[str, Any]) -> list[str]:
+    """Every model name referenced by the config, deduped, order-preserved."""
+    models: list[str] = []
+    for section in ("rules", "tier_overrides"):
+        entries = config.get(section)
+        if isinstance(entries, dict):
+            models.extend(value for value in entries.values() if isinstance(value, str))
+    default = config.get("default")
+    if isinstance(default, str):
+        models.append(default)
+    return list(dict.fromkeys(models))
+
+
+async def _missing_models(config: dict[str, Any]) -> list[str] | None:
+    """Configured models absent from /api/tags; None when Ollama is unreachable.
+
+    Best-effort decoration — callers must succeed regardless of the answer.
+    """
+    installed = await client.list_model_names()
+    if installed is None:
+        return None
+    return [
+        model
+        for model in _configured_models(config)
+        if not client.model_available(model, installed)
+    ]
+
+
 @register_tool(
     name="route",
     description=(
@@ -273,6 +301,12 @@ async def get_routing_config(arguments: dict[str, Any]) -> dict[str, Any]:
             model=None,
         )
 
+    # Annotate with configured-but-not-pulled models when Ollama is reachable;
+    # omit the field entirely (never fail) when it isn't.
+    missing = await _missing_models(config)
+    if missing is not None:
+        config["missing_models"] = missing
+
     log_tool_call(
         tool="get_routing_config",
         duration_ms=_duration_ms(start),
@@ -398,6 +432,9 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
 
     try:
         _atomic_write_routing_config(next_config)
+        # Invalidate as soon as the on-disk file is replaced — if the history
+        # insert below fails, the cache must not keep serving the old config.
+        _invalidate_cache()
         repo = get_repo()
         repo.insert_routing_history(
             task=task, old_model=previous_model, new_model=model, reason=reason
@@ -419,7 +456,6 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
             model=None,
         )
 
-    _invalidate_cache()
     log_tool_call(
         tool="update_routing_rule",
         duration_ms=_duration_ms(start),
@@ -428,7 +464,17 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
         error_code=None,
         eval_id=None,
     )
-    return {"updated": True, "previous_model": previous_model, "new_model": model}
+    result: dict[str, Any] = {
+        "updated": True,
+        "previous_model": previous_model,
+        "new_model": model,
+    }
+    # Non-blocking: Claude may legitimately configure a model ahead of pulling
+    # it, but should know the rule won't resolve until the pull happens.
+    installed = await client.list_model_names()
+    if installed is not None and not client.model_available(model, installed):
+        result["warning"] = f"model {model!r} is not currently pulled (ollama pull {model})"
+    return result
 
 
 @register_tool(

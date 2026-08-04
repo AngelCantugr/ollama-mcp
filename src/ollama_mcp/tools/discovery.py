@@ -166,7 +166,35 @@ async def health(arguments: dict[str, Any]) -> dict[str, Any]:
             with suppress(OSError):
                 probe_path.unlink(missing_ok=True)
 
-    response = {"ollama": ollama_status, "db": db_status, "data_dir": str(data_dir)}
+    response: dict[str, Any] = {
+        "ollama": ollama_status,
+        "db": db_status,
+        "data_dir": str(data_dir),
+    }
+
+    # Best-effort config/reality drift check: are the models routing.json
+    # references actually pulled? Reuses the tags response fetched above and
+    # never fails the health call itself.
+    if tags_error_code is None:
+        installed: list[str] = []
+        raw_models = tags_response.get("models")
+        if isinstance(raw_models, list):
+            for item in raw_models:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    installed.append(item["name"])
+        with suppress(ValueError, paths.PathError, OSError):
+            # Imported lazily: routing imports storage at module load, and
+            # health must stay usable even if that subsystem is unhealthy.
+            from ollama_mcp.tools.routing import _configured_models, _load_routing_config
+
+            missing = [
+                model
+                for model in _configured_models(_load_routing_config())
+                if not client.model_available(model, installed)
+            ]
+            response["routing_models_available"] = not missing
+            response["routing_models_missing"] = missing
+
     log_tool_call(
         tool="health",
         duration_ms=(time.perf_counter() - start) * 1000,
