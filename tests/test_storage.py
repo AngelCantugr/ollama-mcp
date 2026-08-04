@@ -264,6 +264,26 @@ def test_get_repo_reuses_cached_connection() -> None:
     assert first._conn is second._conn
 
 
+def test_get_repo_reopens_after_external_db_replacement() -> None:
+    """Deleting evals.db while the server runs must not leave the cached
+    connection writing to the unlinked ghost inode."""
+    import os
+
+    from ollama_mcp.storage.db import _resolve_db_path
+
+    first = get_repo()
+    eval_id = first.insert_partial(prompt="before", models=["m"])
+    assert first.get(eval_id) is not None
+
+    os.remove(_resolve_db_path())
+
+    second = get_repo()
+    assert second._conn is not first._conn
+    # Fresh file: migrated schema, old row gone.
+    assert second.get(eval_id) is None
+    assert second.insert_partial(prompt="after", models=["m"])
+
+
 def test_get_insights_includes_model_with_no_wins(repo: EvalsRepo) -> None:
     repo.insert_complete(
         prompt="p1",

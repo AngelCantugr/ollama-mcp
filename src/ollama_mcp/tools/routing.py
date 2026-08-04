@@ -16,10 +16,12 @@ import jsonschema  # type: ignore[import-untyped]
 from ollama_mcp import client, paths
 from ollama_mcp.envelope import wrap_untrusted
 from ollama_mcp.errors import ErrorCode, make_error
-from ollama_mcp.logging import log_tool_call
+from ollama_mcp.logging import get_logger, log_tool_call
 from ollama_mcp.storage import get_repo
 from ollama_mcp.storage.evals_repo import TASK_TYPE_ORDER, EvalRow
 from ollama_mcp.tools import register_tool
+
+_log = get_logger("ollama_mcp.tools.routing")
 
 _DEFAULT_TIMEOUT_MS = 120_000
 _DEFAULT_ROUTING_CONFIG = "routing.json"
@@ -43,6 +45,19 @@ def _configured_models(config: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(models))
 
 
+def missing_models(config: dict[str, Any], installed: list[str]) -> list[str]:
+    """Configured models absent from the installed tag list.
+
+    The single definition of "missing" — health's drift check and the
+    missing_models annotation below must never disagree on it.
+    """
+    return [
+        model
+        for model in _configured_models(config)
+        if not client.model_available(model, installed)
+    ]
+
+
 async def _missing_models(config: dict[str, Any]) -> list[str] | None:
     """Configured models absent from /api/tags; None when Ollama is unreachable.
 
@@ -51,11 +66,7 @@ async def _missing_models(config: dict[str, Any]) -> list[str] | None:
     installed = await client.list_model_names()
     if installed is None:
         return None
-    return [
-        model
-        for model in _configured_models(config)
-        if not client.model_available(model, installed)
-    ]
+    return missing_models(config, installed)
 
 
 @register_tool(
@@ -432,21 +443,6 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
 
     try:
         _atomic_write_routing_config(next_config)
-        # Invalidate as soon as the on-disk file is replaced — if the history
-        # insert below fails, the cache must not keep serving the old config.
-        _invalidate_cache()
-        repo = get_repo()
-        repo.insert_routing_history(
-            task=task, old_model=previous_model, new_model=model, reason=reason
-        )
-    except sqlite3.DatabaseError as exc:
-        return _error_result(
-            tool="update_routing_rule",
-            start=start,
-            code=ErrorCode.DB_ERROR,
-            message=str(exc),
-            model=None,
-        )
     except (paths.PathError, OSError) as exc:
         return _error_result(
             tool="update_routing_rule",
@@ -455,6 +451,24 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
             message=str(exc),
             model=None,
         )
+
+    # The on-disk file is replaced from here on: the cache must reload from
+    # disk, and a history-insert failure below must NOT masquerade as "nothing
+    # changed" — the routing change already took effect, so report success
+    # with an explicit history_error instead of a retryable DB_ERROR (a retry
+    # would recompute previous_model from the new config and record a bogus
+    # no-op transition).
+    _invalidate_cache()
+
+    history_error: str | None = None
+    try:
+        repo = get_repo()
+        repo.insert_routing_history(
+            task=task, old_model=previous_model, new_model=model, reason=reason
+        )
+    except (sqlite3.DatabaseError, paths.PathError, OSError) as exc:
+        _log.error("routing_history insert failed after config write: %s", exc)
+        history_error = f"routing.json updated, but recording routing_history failed: {exc}"
 
     log_tool_call(
         tool="update_routing_rule",
@@ -469,6 +483,8 @@ async def update_routing_rule(arguments: dict[str, Any]) -> dict[str, Any]:
         "previous_model": previous_model,
         "new_model": model,
     }
+    if history_error is not None:
+        result["history_error"] = history_error
     # Non-blocking: Claude may legitimately configure a model ahead of pulling
     # it, but should know the rule won't resolve until the pull happens.
     installed = await client.list_model_names()

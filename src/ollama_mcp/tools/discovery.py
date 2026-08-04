@@ -12,6 +12,7 @@ from ollama_mcp import client, paths
 from ollama_mcp.errors import ErrorCode, make_error
 from ollama_mcp.logging import log_tool_call
 from ollama_mcp.tools import register_tool
+from ollama_mcp.tools.routing import _load_routing_config, missing_models
 
 _EMPTY_OBJECT_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}, "required": []}
 _HEALTH_PROBE_PREFIX = ".health-probe-"
@@ -174,24 +175,12 @@ async def health(arguments: dict[str, Any]) -> dict[str, Any]:
 
     # Best-effort config/reality drift check: are the models routing.json
     # references actually pulled? Reuses the tags response fetched above and
-    # never fails the health call itself.
+    # never fails the health call itself (suppress covers every failure mode
+    # _load_routing_config normalizes to).
     if tags_error_code is None:
-        installed: list[str] = []
-        raw_models = tags_response.get("models")
-        if isinstance(raw_models, list):
-            for item in raw_models:
-                if isinstance(item, dict) and isinstance(item.get("name"), str):
-                    installed.append(item["name"])
+        installed = client.extract_model_names(tags_response)
         with suppress(ValueError, paths.PathError, OSError):
-            # Imported lazily: routing imports storage at module load, and
-            # health must stay usable even if that subsystem is unhealthy.
-            from ollama_mcp.tools.routing import _configured_models, _load_routing_config
-
-            missing = [
-                model
-                for model in _configured_models(_load_routing_config())
-                if not client.model_available(model, installed)
-            ]
+            missing = missing_models(_load_routing_config(), installed)
             response["routing_models_available"] = not missing
             response["routing_models_missing"] = missing
 

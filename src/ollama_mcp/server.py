@@ -14,7 +14,7 @@ from mcp.server.stdio import stdio_server
 
 from ollama_mcp import logging as mcp_logging
 from ollama_mcp.errors import ErrorCode, make_error
-from ollama_mcp.storage import get_connection, migrate
+from ollama_mcp.storage import get_repo
 
 # Importing the tools package triggers auto-discovery of every submodule
 # (see ollama_mcp/tools/__init__.py). Each module's @register_tool decorator
@@ -50,9 +50,12 @@ async def call_tool(name: str, arguments: dict[str, object]) -> list[types.TextC
     except Exception as exc:
         # Tool handlers translate expected failures themselves; anything that
         # reaches here is a bug, but it must still surface as an envelope
-        # rather than crashing the MCP response stream.
+        # rather than crashing the MCP response stream. Internal bugs are
+        # deterministic — override DB_ERROR's default retryable=true so the
+        # client doesn't retry a permanently failing call.
         _log.error("unhandled exception in tool %s", name, exc_info=True)
         payload = make_error(ErrorCode.DB_ERROR, f"internal error in tool {name!r}: {exc}")
+        payload["error"]["retryable"] = False
         text = json.dumps(payload)
     return [types.TextContent(type="text", text=text)]
 
@@ -61,14 +64,13 @@ async def _main() -> None:
     _log.info("ollama-mcp server starting")
     # Run migrations at startup so every tool sees a ready schema and we fail
     # fast before opening the MCP stdio transport if storage is unhealthy.
-    conn = get_connection()
+    # get_repo() migrates AND primes the shared connection cache — using it
+    # here keeps startup and tool calls on the same connection lifecycle.
     try:
-        migrate(conn)
+        get_repo()
     except Exception:
         _log.error("database migration failed during startup", exc_info=True)
         raise
-    finally:
-        conn.close()
 
     async with stdio_server() as (read_stream, write_stream):
         init_opts: InitializationOptions = app.create_initialization_options()

@@ -42,11 +42,14 @@ def tmp_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[No
     data_dir.mkdir()
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     yield
-    # The process-wide connection cache is keyed by DB path; close it so the
-    # tmp dir can be torn down and the next test starts from a cold cache.
-    # The /api/tags TTL cache must likewise not leak across respx mocks.
+    # Process-wide caches must not leak across tests: the connection cache is
+    # keyed by DB path (close it so the tmp dir can be torn down), the
+    # /api/tags TTL cache must not leak across respx mocks, and the routing
+    # config cache must not serve a config bound to a torn-down DATA_DIR.
     from ollama_mcp.client import reset_model_names_cache
     from ollama_mcp.storage.db import close_cached_connection
+    from ollama_mcp.tools.routing import _invalidate_cache
 
     close_cached_connection()
     reset_model_names_cache()
+    _invalidate_cache()

@@ -17,8 +17,10 @@ _DEFAULT_TIMEOUT_MS = 120_000
 
 # Availability annotations (missing_models, health checks) are best-effort
 # decoration, not correctness — a short TTL keeps them from hammering Ollama
-# on every routing tool call.
+# on every routing tool call, and a short probe timeout keeps a wedged Ollama
+# from stalling tools whose real work is local (routing.json reads/writes).
 _MODEL_NAMES_TTL_S = 30.0
+_PROBE_TIMEOUT_MS = 2_000
 _model_names_cache: tuple[float, list[str]] | None = None
 
 
@@ -35,15 +37,6 @@ def _default_timeout_ms() -> int:
     # Match the per-tool resolvers: a non-positive timeout is a misconfig,
     # not a request for zero patience.
     return ms if ms > 0 else _DEFAULT_TIMEOUT_MS
-
-
-def get_client() -> httpx.AsyncClient:
-    """Return a configured async httpx client pointed at OLLAMA_HOST."""
-    timeout_s = _default_timeout_ms() / 1000.0
-    return httpx.AsyncClient(
-        base_url=_ollama_host(),
-        timeout=httpx.Timeout(timeout_s),
-    )
 
 
 async def generate(
@@ -87,14 +80,21 @@ async def generate(
         )
     except httpx.HTTPError as exc:
         return _to_dict(make_error(ErrorCode.OLLAMA_UNREACHABLE, str(exc)))
+    except ValueError:
+        # resp.json() raises json.JSONDecodeError (a ValueError), which is not
+        # an httpx error — a 200 with a non-JSON body must not escape.
+        return _to_dict(
+            make_error(ErrorCode.OLLAMA_UNREACHABLE, "Malformed JSON response from Ollama")
+        )
 
 
-async def list_tags() -> dict[str, Any]:
+async def list_tags(timeout_ms: int | None = None) -> dict[str, Any]:
     """Call /api/tags and return the parsed JSON body."""
+    timeout_s = (timeout_ms if timeout_ms is not None else _default_timeout_ms()) / 1000.0
     try:
         async with httpx.AsyncClient(
             base_url=_ollama_host(),
-            timeout=httpx.Timeout(_default_timeout_ms() / 1000.0),
+            timeout=httpx.Timeout(timeout_s),
         ) as client:
             resp = await client.get("/api/tags")
             resp.raise_for_status()
@@ -108,6 +108,25 @@ async def list_tags() -> dict[str, Any]:
         )
     except httpx.HTTPError as exc:
         return _to_dict(make_error(ErrorCode.OLLAMA_UNREACHABLE, str(exc)))
+    except ValueError:
+        return _to_dict(
+            make_error(ErrorCode.OLLAMA_UNREACHABLE, "Malformed JSON response from Ollama")
+        )
+
+
+def extract_model_names(tags_payload: dict[str, Any]) -> list[str]:
+    """Pull the installed model names out of a /api/tags payload.
+
+    Single owner of the tags payload shape — callers that already hold a tags
+    response (health) and the cached lookup below must never disagree on it.
+    """
+    models = tags_payload.get("models")
+    names: list[str] = []
+    if isinstance(models, list):
+        for entry in models:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                names.append(entry["name"])
+    return names
 
 
 async def list_model_names() -> list[str] | None:
@@ -115,23 +134,20 @@ async def list_model_names() -> list[str] | None:
 
     Successful lookups are cached for a short TTL. Failures are NOT cached and
     return None rather than an error envelope — callers treat availability
-    info as best-effort and must never fail their own call over it.
+    info as best-effort and must never fail their own call over it. Uses a
+    short probe timeout, never the inference timeout: a wedged Ollama must not
+    stall tools whose real work is local.
     """
     global _model_names_cache
     now = time.monotonic()
     if _model_names_cache is not None and now - _model_names_cache[0] < _MODEL_NAMES_TTL_S:
         return _model_names_cache[1]
 
-    result = await list_tags()
+    result = await list_tags(timeout_ms=_PROBE_TIMEOUT_MS)
     if "error" in result:
         return None
 
-    models = result.get("models")
-    names: list[str] = []
-    if isinstance(models, list):
-        for entry in models:
-            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-                names.append(entry["name"])
+    names = extract_model_names(result)
     _model_names_cache = (now, names)
     return names
 

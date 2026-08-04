@@ -356,6 +356,27 @@ async def test_update_routing_rule_warns_when_model_not_pulled(
     assert "ollama pull" in result["warning"]
 
 
+async def test_update_routing_rule_reports_history_failure_as_partial_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A history-insert failure after the config write must not masquerade as
+    a retryable no-op — the routing change already took effect."""
+
+    def _broken_get_repo() -> object:
+        raise OSError("simulated history storage failure")
+
+    monkeypatch.setattr("ollama_mcp.tools.routing.get_repo", _broken_get_repo)
+
+    result = await routing.update_routing_rule({"task": "code", "model": "mistral"})
+
+    assert result["updated"] is True
+    assert result["new_model"] == "mistral"
+    assert "routing_history failed" in result["history_error"]
+
+    config = await routing.get_routing_config({})
+    assert config["rules"]["code"] == "mistral"
+
+
 async def test_update_routing_rule_no_warning_when_ollama_unreachable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

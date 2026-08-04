@@ -53,11 +53,15 @@ def _discover_migrations() -> list[_Migration]:
     return sorted(migrations, key=lambda migration: migration.version)
 
 
+def _resolve_db_path() -> str:
+    """Resolve (and create if absent) the DB file under DATA_DIR."""
+    db_filename = os.environ.get("DB_PATH", "evals.db")
+    return str(create_data_file(db_filename))
+
+
 def get_connection() -> sqlite3.Connection:
     """Open a hardened SQLite connection for eval storage."""
-    db_filename = os.environ.get("DB_PATH", "evals.db")
-    db_path = create_data_file(db_filename)
-    return _open_connection(str(db_path))
+    return _open_connection(_resolve_db_path())
 
 
 def _open_connection(db_path: str) -> sqlite3.Connection:
@@ -102,32 +106,47 @@ def migrate(conn: sqlite3.Connection) -> None:
         current_version = migration.version
 
 
-# One live connection per resolved DB path, reused across tool calls. Tool
+# One live connection per resolved DB file, reused across tool calls. Tool
 # handlers all run on the event-loop thread, so sequential sharing is safe;
 # opening (and never closing) a connection per call leaked descriptors and
-# re-ran migration discovery on every invocation.
-_CACHED_CONN: tuple[str, sqlite3.Connection] | None = None
+# re-ran migration discovery on every invocation. The cache key includes the
+# file identity (dev, inode), not just the path: an externally deleted or
+# replaced evals.db must trigger a reopen, not silent writes to a ghost inode.
+_CACHED_CONN: tuple[str, tuple[int, int], sqlite3.Connection] | None = None
+
+
+def _file_identity(db_path: str) -> tuple[int, int]:
+    stat = os.stat(db_path)
+    return (stat.st_dev, stat.st_ino)
 
 
 def get_repo() -> EvalsRepo:
     """Return an EvalsRepo backed by the cached, migrated connection.
 
-    The cache is keyed by the resolved DB path so a DATA_DIR/DB_PATH change
-    (tests point each case at a fresh temp dir) transparently closes the old
-    connection and opens a new one. Migrations run once per opened connection,
-    not once per tool call.
+    The cache is keyed by resolved DB path + file identity, so a
+    DATA_DIR/DB_PATH change (tests point each case at a fresh temp dir) or an
+    external delete/replace of the DB file transparently closes the old
+    connection and opens a fresh one. Migrations run once per opened
+    connection, not once per tool call.
     """
     global _CACHED_CONN
-    db_filename = os.environ.get("DB_PATH", "evals.db")
-    db_path = str(create_data_file(db_filename))
+    # create_data_file recreates a deleted DB file, so _file_identity below
+    # always has a file to stat — a fresh (empty) file gets a new inode and
+    # therefore misses the cache and re-migrates.
+    db_path = _resolve_db_path()
+    identity = _file_identity(db_path)
 
-    if _CACHED_CONN is not None and _CACHED_CONN[0] == db_path:
-        return EvalsRepo(_CACHED_CONN[1])
+    if _CACHED_CONN is not None and _CACHED_CONN[0] == db_path and _CACHED_CONN[1] == identity:
+        return EvalsRepo(_CACHED_CONN[2])
 
     close_cached_connection()
     conn = _open_connection(db_path)
-    migrate(conn)
-    _CACHED_CONN = (db_path, conn)
+    try:
+        migrate(conn)
+    except Exception:
+        conn.close()
+        raise
+    _CACHED_CONN = (db_path, identity, conn)
     return EvalsRepo(conn)
 
 
@@ -135,5 +154,5 @@ def close_cached_connection() -> None:
     """Close and drop the cached connection (tests, shutdown)."""
     global _CACHED_CONN
     if _CACHED_CONN is not None:
-        _CACHED_CONN[1].close()
+        _CACHED_CONN[2].close()
         _CACHED_CONN = None
